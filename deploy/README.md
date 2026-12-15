@@ -5,6 +5,7 @@ Three ways to run a DARM-ANN cluster, smallest to largest.
 ## 1. Docker Compose (local / single host)
 
 ```bash
+export GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)   # required; there is no default (or put it in .env)
 docker compose up --build
 # nodes:      http://localhost:3001..3003/darm/dashboard
 # monitor:    http://localhost:3001/darm/monitor

@@ -146,6 +146,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Generate a throwaway Grafana admin password for this run
+        run: |
+          pw="$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          echo "GRAFANA_ADMIN_PASSWORD=$pw" >> "$GITHUB_ENV"
       - name: Bring up the 3-node cluster
         run: docker compose up -d --build
       - name: Wait for all three nodes to report healthy
