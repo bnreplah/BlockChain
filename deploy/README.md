@@ -29,7 +29,7 @@ kubectl -n darm-ann port-forward svc/darm-ann 3001:3001
 ```bash
 helm install darm deploy/helm/darm-ann \
   --namespace darm-ann --create-namespace \
-  --set tokens.api="op-secret:operator,ro-secret:read" \
+  --set-string 'tokens.api=op-secret:operator\,ro-secret:read' \
   --set tokens.cluster="cluster-secret" \
   --set image.tag=latest
 ```

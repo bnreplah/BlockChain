@@ -202,13 +202,20 @@ jobs:
           kind load docker-image darm-ann:ci --name darm
       - name: Install Helm chart (1 replica, no ServiceMonitor CRD in kind)
         run: |
+          # Token lists contain commas, which `--set` treats as value separators
+          # (it failed with: key "ro:read" has no value). Use a values file.
+          cat > "$RUNNER_TEMP/ci-values.yaml" <<'EOF'
+          tokens:
+            api: "op:operator,ro:read"
+            cluster: "cl"
+          EOF
           helm install darm deploy/helm/darm-ann \
             --namespace darm-ann --create-namespace \
             --set image.tag=ci --set image.pullPolicy=IfNotPresent \
             --set replicaCount=1 \
             --set serviceMonitor.enabled=false \
             --set config.minAgeMs=0 \
-            --set tokens.api="op:operator,ro:read" --set tokens.cluster="cl" \
+            -f "$RUNNER_TEMP/ci-values.yaml" \
             --wait --timeout 180s
       - name: Wait for the pod to be ready
         run: kubectl -n darm-ann rollout status statefulset/darm-ann --timeout=180s
