@@ -1502,6 +1502,122 @@ section('metrics (Prometheus exposition)');
   });
 }
 
+section('consensus/bft round catch-up (restart / lag)');
+{
+  const { InProcessBus } = require('./consensus/transport');
+  const { BFTNode } = require('./consensus/bft');
+  const ValidatorKey = require('./consensus/validatorKey');
+  const BVAS = require('./engine/bvas');
+
+  // n=7, tauC=0.67 => f=2: skipping a round needs 3 (= f+1) distinct validators provably ahead.
+  function lagging() {
+    const keys = Array.from({ length: 7 }, () => new ValidatorKey());
+    const validators = new Map();
+    keys.forEach((k, i) => validators.set(`v${i}`, { publicKeyB64: k.publicKeyB64, weight: 1 }));
+    const node = new BFTNode({ nodeId: 'v0', key: keys[0], validators, transport: new InProcessBus(), tauC: 0.67, evaluate: () => ({ vote: 'YES', score: 0.9 }) });
+    node.start({ claim_id: 'c' });
+    return { node, keys };
+  }
+  const signedPrecommit = (keys, i, round) => {
+    const m = { type: 'PRECOMMIT', round, claim_id: 'c', from: `v${i}`, choice: 'value' };
+    m.sig = keys[i].sign(Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round, claim_id: 'c', from: m.from, choice: 'value' })));
+    return m;
+  };
+  const signedValuePrevote = (keys, i, round) => {
+    const vote = { claim_id: 'c', node_id: `v${i}`, vote: 'YES', vote_score: 0.9, publicKey: keys[i].publicKeyB64 };
+    vote.signature = keys[i].sign(BVAS.canonicalVoteBytes(vote));
+    return { type: 'PREVOTE', round, claim_id: 'c', from: `v${i}`, choice: 'value', vote };
+  };
+
+  test('a lagging node jumps to the round that f+1 distinct validators have authentically reached', () => {
+    const { node, keys } = lagging();
+    assert.strictEqual(node.round, 0);
+    node.handle(signedPrecommit(keys, 1, 3));
+    node.handle(signedPrecommit(keys, 2, 3));
+    assert.strictEqual(node.round, 0, 'two validators (f) are not enough: they could both be Byzantine');
+    node.handle(signedPrecommit(keys, 3, 3));
+    assert.strictEqual(node.round, 3, 'three (f+1) include an honest one, so round 3 is real');
+  });
+
+  test('the jump target is the round f+1 validators reached, not the highest anyone claims', () => {
+    const { node, keys } = lagging();
+    node.handle(signedPrecommit(keys, 1, 6));
+    node.handle(signedPrecommit(keys, 2, 2));
+    node.handle(signedPrecommit(keys, 3, 4));
+    assert.strictEqual(node.round, 2, 'only round 2 is reached by all three (f+1) validators; 4 by two, 6 by one');
+    node.handle(signedPrecommit(keys, 4, 5));
+    assert.strictEqual(node.round, 4, 'now three validators (6, 5, 4) are at round >= 4, so it is vouched for');
+  });
+
+  test('one Byzantine validator cannot drag a node forward, however many rounds it claims', () => {
+    const { node, keys } = lagging();
+    for (let r = 1; r <= 9; r++) { node.handle(signedPrecommit(keys, 1, r)); node.handle(signedValuePrevote(keys, 1, r)); }
+    assert.strictEqual(node.round, 0, 'a single sender, repeated, is still one validator');
+  });
+
+  test('unsigned nil prevotes and forged signatures never count toward a skip', () => {
+    const { node, keys } = lagging();
+    for (const i of [1, 2, 3, 4]) node.handle({ type: 'PREVOTE', round: 5, claim_id: 'c', from: `v${i}`, choice: 'nil' });
+    const forger = new ValidatorKey();
+    for (const i of [1, 2, 3, 4]) {
+      const m = { type: 'PRECOMMIT', round: 5, claim_id: 'c', from: `v${i}`, choice: 'value' };
+      m.sig = forger.sign(Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round: 5, claim_id: 'c', from: m.from, choice: 'value' })));
+      node.handle(m);
+    }
+    node.handle({ type: 'PRECOMMIT', round: 5, claim_id: 'c', from: 'not-a-validator', choice: 'value', sig: 'x' });
+    assert.strictEqual(node.round, 0, 'spoofed or unauthenticated messages must not move the node');
+  });
+
+  test('future-round memory is bounded: far-away rounds are ignored and repeats are not stored twice', () => {
+    const { node, keys } = lagging();
+    for (let r = 1; r <= 5000; r++) node.handle(signedPrecommit(keys, 1, r));
+    assert.ok(node._future.size <= 64, `at most the window of rounds is held, got ${node._future.size}`);
+    const before = [...node._future.values()].reduce((a, b) => a + b.size, 0);
+    for (let k = 0; k < 50; k++) node.handle(signedPrecommit(keys, 1, 2));
+    assert.strictEqual([...node._future.values()].reduce((a, b) => a + b.size, 0), before, 'a repeated (type, sender, round) is stored once');
+  });
+
+  test('messages buffered for a round are replayed when the node enters it (no lost votes)', () => {
+    const { node, keys } = lagging();
+    // 3 validators vouch for round 2; their precommits are buffered and replayed on entry,
+    // so the round-2 tally already holds them and nothing has to be re-sent.
+    for (const i of [1, 2, 3]) node.handle(signedPrecommit(keys, i, 2));
+    assert.strictEqual(node.round, 2);
+    const rs = node.rounds.get(2);
+    for (const i of [1, 2, 3]) assert.ok(rs.precommits.has(`v${i}`), `v${i}'s buffered precommit was applied`);
+  });
+
+  test('a stale or earlier-round message after the jump is still ignored', () => {
+    const { node, keys } = lagging();
+    for (const i of [1, 2, 3]) node.handle(signedPrecommit(keys, i, 3));
+    node.handle(signedPrecommit(keys, 4, 1));
+    assert.ok(!node.rounds.has(1) || !node.rounds.get(1).precommits.has('v4'), 'round 1 is behind us');
+  });
+
+  test('messages about a different claim never move or fill the buffer (stale attempts at the same height)', () => {
+    const { node, keys } = lagging();
+    const other = (i, round) => {
+      const m = { type: 'PRECOMMIT', round, claim_id: 'an-earlier-attempt', from: `v${i}`, choice: 'value' };
+      m.sig = keys[i].sign(Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round, claim_id: 'an-earlier-attempt', from: m.from, choice: 'value' })));
+      return m;
+    };
+    for (const i of [1, 2, 3, 4, 5, 6]) node.handle(other(i, 8));
+    assert.strictEqual(node.round, 0, 'authentic but about another claim: no skip');
+    assert.strictEqual(node._future.size, 0, 'and not buffered either');
+  });
+
+  test('a node that has not started yet remembers nothing and cannot be skipped', () => {
+    const keys = Array.from({ length: 7 }, () => new ValidatorKey());
+    const validators = new Map();
+    keys.forEach((k, i) => validators.set(`v${i}`, { publicKeyB64: k.publicKeyB64, weight: 1 }));
+    const node = new BFTNode({ nodeId: 'v0', key: keys[0], validators, transport: new InProcessBus(), tauC: 0.67, evaluate: () => ({ vote: 'YES', score: 0.9 }) });
+    for (const i of [1, 2, 3]) node.handle(signedPrecommit(keys, i, 3));
+    assert.strictEqual(node._future.size, 0);
+    node.start({ claim_id: 'c' });
+    assert.strictEqual(node.round, 0, 'starting begins at round 0 as before');
+  });
+}
+
 section('facade integration');
 {
   test('observe → consolidate → query end-to-end; state() reports chains', () => {
