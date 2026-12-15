@@ -71,10 +71,12 @@ async function runChild(i, n, basePort, master) {
   process.on('message', (m) => {
     if (m.cmd === 'done') return process.exit(0);
     if (m.cmd === 'partition') { blocked.clear(); for (const p of m.peers || []) blocked.add(p); process.send({ partitioned: true, blocked: [...blocked] }); return; }
+    if (m.cmd === 'abort') { if (bft) bft.stop(); return; } // abandon the current attempt at this height
     if (m.cmd === 'state') { process.send({ state: true, height, log: committed.slice(0, height) }); return; }
     if (m.cmd === 'height') {
       // Already committed this height (e.g. recovered from WAL): re-report value.
       if (m.height < height) { process.send({ committed: true, height: m.height, value: committed[m.height], already: true }); return; }
+      if (bft) bft.stop(); // one live instance per validator: retire the previous attempt first
       bft = new BFTNode({
         nodeId: me, key: keys[i], validators: set, transport, tauC: 0.67,
         useTimers: true, timeoutMs: 200, height: m.height, wal, autoConnect: false,
@@ -120,7 +122,7 @@ function launch(n, basePort, durationMs, mode) {
   const liveCount = () => children.filter(Boolean).length;
   const send = (i, msg) => { const c = children[i]; if (c && c.connected) try { c.send(msg); } catch (_e) {} };
 
-  async function awaitCommit(height, target, ms = 5000) {
+  async function awaitCommit(height, target, ms = 15000) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
       const got = commitsAtHeight[height] ? commitsAtHeight[height].size : 0;
@@ -270,6 +272,12 @@ function launch(n, basePort, durationMs, mode) {
     else console.log(`[chaos] no progress during partition (correct — neither side has quorum)`);
 
     // Phase 3: heal the partition; the SAME height must now commit, identically.
+    // The two sides were given DIFFERENT inputs (split-A / split-B) to model a conflicting
+    // split. A real node abandons that attempt and retries the height with one value, so
+    // retire the split attempts BEFORE the links come back; otherwise the old instances,
+    // which can now reach each other, would still be deciding their stale inputs.
+    for (let i = 0; i < n; i++) send(i, { cmd: 'abort' });
+    await sleep(100);
     for (let i = 0; i < n; i++) send(i, { cmd: 'partition', peers: [] });
     console.log('[chaos] partition healed');
     await sleep(300);

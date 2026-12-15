@@ -187,7 +187,7 @@ state — no restart required.
 docker build -t darm-ann:latest .
 helm install darm deploy/helm/darm-ann \
   --namespace darm-ann --create-namespace \
-  --set tokens.api="ops-secret:operator,read-secret:read" \
+  --set-string 'tokens.api=ops-secret:operator\,read-secret:read' \
   --set tokens.cluster="cluster-secret"
 ```
 

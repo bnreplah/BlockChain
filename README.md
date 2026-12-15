@@ -37,6 +37,7 @@ npm run darm:demo     # narrated end-to-end demo
 npm run darm:cluster  # multi-process TCP BFT consensus
 npm run darm:rsm      # live node-join + shared-LTM replication via consensus
 npm run darm:serve    # HTTP node + operator dashboard at /darm/dashboard
+export GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)   # required; or set it in .env (see .env.example)
 docker compose up --build   # 3-node cluster + Prometheus + Grafana dashboards
 #   nodes: http://localhost:3001..3003/darm/dashboard
 #   Grafana: http://localhost:3000   ·   Prometheus: http://localhost:9090

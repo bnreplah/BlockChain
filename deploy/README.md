@@ -5,6 +5,7 @@ Three ways to run a DARM-ANN cluster, smallest to largest.
 ## 1. Docker Compose (local / single host)
 
 ```bash
+export GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)   # required; there is no default (or put it in .env)
 docker compose up --build
 # nodes:      http://localhost:3001..3003/darm/dashboard
 # monitor:    http://localhost:3001/darm/monitor
@@ -28,7 +29,7 @@ kubectl -n darm-ann port-forward svc/darm-ann 3001:3001
 ```bash
 helm install darm deploy/helm/darm-ann \
   --namespace darm-ann --create-namespace \
-  --set tokens.api="op-secret:operator,ro-secret:read" \
+  --set-string 'tokens.api=op-secret:operator\,ro-secret:read' \
   --set tokens.cluster="cluster-secret" \
   --set image.tag=latest
 ```

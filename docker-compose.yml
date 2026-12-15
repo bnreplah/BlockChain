@@ -69,10 +69,13 @@ services:
   # Grafana with a provisioned Prometheus datasource + DARM-ANN dashboard.
   grafana:
     image: grafana/grafana:latest
-    ports: ["3000:3000"]
+    # Loopback only: the dashboard is for the operator's machine. Put a reverse proxy
+    # with TLS in front of it if it must be reachable from elsewhere.
+    ports: ["127.0.0.1:3000:3000"]
     environment:
       GF_SECURITY_ADMIN_USER: "admin"
-      GF_SECURITY_ADMIN_PASSWORD: "darm"
+      # Required, never committed: set it in .env or the shell (see .env.example).
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD, see .env.example}"
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
     volumes:

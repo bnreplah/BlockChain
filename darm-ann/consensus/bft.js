@@ -22,6 +22,10 @@ const ValidatorKey = require('./validatorKey');
  *     fire timeouts, deterministically, until commit or maxRounds.
  *   • asynchronous (TCP): real setTimeout timers (enable with useTimers:true).
  */
+// How many rounds ahead of the current one a node will remember messages for. Bounds the
+// memory a peer can make us hold: at most FUTURE_WINDOW rounds x (3 types x n senders).
+const FUTURE_WINDOW = 64;
+
 class BFTNode {
   constructor({ nodeId, key, validators, transport, tauC = 0.67, evaluate, onDecide, faulty = false, useTimers = false, timeoutMs = 300, maxRounds = null, wal = null, height = 0, autoConnect = true }) {
     this.nodeId = nodeId;
@@ -84,6 +88,8 @@ class BFTNode {
     this.decided = false;
     this.locked = null; // { round } — we only ever lock the single value
     this.rounds = new Map(); // round -> { proposal, prevotes:Map, precommits:Map, prevoted, precommitted }
+    this._future = new Map(); // round -> Map(`type:sender` -> msg): AUTHENTICATED messages for rounds ahead of ours
+    this._peerRound = new Map(); // validator id -> highest round it has authentically shown us
     this._timer = null;
   }
 
@@ -101,6 +107,17 @@ class BFTNode {
     // Rotate the leader by both height and round so successive heights and
     // failed rounds pick different proposers.
     return this.validatorIds[(this.height + round) % this.validatorIds.length];
+  }
+
+  /**
+   * Halt this instance: no more timers, messages or decisions. A node that replaces its
+   * instance for a height (restart of a round, a re-attempt) must stop the old one, or two
+   * instances of one validator would keep acting on the same height.
+   */
+  stop() {
+    this.decided = true;
+    if (this._timer) clearTimeout(this._timer);
+    this._timer = null;
   }
 
   /** Begin consensus on `value` at round 0. */
@@ -130,6 +147,89 @@ class BFTNode {
       this._doPrevote(round); // proposer prevotes its own proposal
     }
     this._arm('propose');
+    this._replayBuffered(round);
+  }
+
+  /**
+   * Who sent `msg`, if (and only if) the message is cryptographically authentic; else null.
+   * SECURITY: only authenticated messages may count toward a round skip. Nil prevotes carry
+   * no signature, so they never qualify: otherwise one spoofing peer could fake f+1 senders.
+   */
+  _authenticSender(msg) {
+    if (msg.type === 'PROPOSE') {
+      const pk = this.validators.get(msg.proposer);
+      if (!pk || msg.proposer !== this.proposerFor(msg.round)) return null;
+      const bytes = Buffer.from(JSON.stringify({ type: 'PROPOSE', round: msg.round, claim_id: msg.claim_id, proposer: msg.proposer }));
+      return ValidatorKey.verify(bytes, msg.sig, pk.publicKeyB64) ? msg.proposer : null;
+    }
+    const known = this.validators.get(msg.from);
+    if (!known) return null;
+    if (msg.type === 'PREVOTE') {
+      const v = msg.vote;
+      if (msg.choice !== 'value' || !v || v.node_id !== msg.from || v.claim_id !== msg.claim_id || v.publicKey !== known.publicKeyB64 || !BVAS.verifyVote(v)) return null;
+      return msg.from;
+    }
+    if (msg.type === 'PRECOMMIT') {
+      const bytes = Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round: msg.round, claim_id: msg.claim_id, from: msg.from, choice: msg.choice }));
+      return ValidatorKey.verify(bytes, msg.sig, known.publicKeyB64) ? msg.from : null;
+    }
+    return null;
+  }
+
+  /**
+   * A message for a round we have not reached. Messages used to be dropped here, and rounds
+   * advanced only by local timers, so a validator that restarted (or lagged) could never line
+   * up with peers that had moved on: liveness was lost after crash/restart churn. Now we
+   * remember authentic future messages (bounded, one per type and sender) and, once enough
+   * distinct validators are provably ahead, skip forward (Tendermint's round-skip rule).
+   */
+  _onFutureRound(msg) {
+    if (!Number.isInteger(msg.round) || msg.round > this.round + FUTURE_WINDOW || msg.round > this.maxRounds) return;
+    // Only messages about THIS node's own claim describe its consensus instance. Messages carry
+    // no height, so claim_id is the instance id: a validator's authentic message about another
+    // claim (e.g. a stale earlier attempt at the same height still running on a peer) says
+    // nothing about the round this instance has reached, and must not move us.
+    if (!this.value || msg.claim_id !== this.value.claim_id) return;
+    const from = this._authenticSender(msg);
+    if (!from) return;
+    let bucket = this._future.get(msg.round);
+    if (!bucket) { bucket = new Map(); this._future.set(msg.round, bucket); }
+    const key = `${msg.type}:${from}`;
+    if (!bucket.has(key)) bucket.set(key, msg); // first one wins; repeats cost a lookup only
+    if (msg.round > (this._peerRound.get(from) ?? -1)) this._peerRound.set(from, msg.round);
+    const target = this._skipTarget();
+    if (target > this.round) this.enterRound(target);
+  }
+
+  /**
+   * The highest round R such that validators holding more than the tolerated-Byzantine weight
+   * (total x (1 - tauC), i.e. f+1 of 7 at tauC 0.67) have each authentically shown they are at
+   * round >= R. At least one of them is honest, so R is a round the network really reached.
+   */
+  _skipTarget() {
+    const byzantine = this.totalWeight * (1 - this.tauC);
+    const ahead = [...this._peerRound]
+      .filter(([, r]) => r > this.round)
+      .map(([id, r]) => [this._weight(id), r])
+      .sort((a, b) => b[1] - a[1]);
+    let weight = 0;
+    for (const [w, r] of ahead) {
+      weight += w;
+      if (weight > byzantine) return r;
+    }
+    return -1;
+  }
+
+  /** On entering `round`: process what we buffered for it; forget rounds we have passed. */
+  _replayBuffered(round) {
+    const bucket = this._future.get(round);
+    for (const r of [...this._future.keys()]) if (r <= round) this._future.delete(r);
+    if (!bucket) return;
+    const order = { PROPOSE: 0, PREVOTE: 1, PRECOMMIT: 2 };
+    for (const m of [...bucket.values()].sort((a, b) => order[a.type] - order[b.type])) {
+      if (this.decided || this.round !== round) break;
+      this.handle(m);
+    }
   }
 
   _send(msg) {
@@ -151,6 +251,7 @@ class BFTNode {
   handle(msg) {
     if (this.decided) return;
     if (msg.round < this.round) return; // stale round
+    if (msg.round > this.round) return this._onFutureRound(msg); // ahead of us: remember it, maybe catch up
     if (msg.type === 'PROPOSE') return this._onPropose(msg);
     if (msg.type === 'PREVOTE') return this._onPrevote(msg);
     if (msg.type === 'PRECOMMIT') return this._onPrecommit(msg);

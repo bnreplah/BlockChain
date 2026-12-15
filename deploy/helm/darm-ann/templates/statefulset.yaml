@@ -25,7 +25,7 @@ spec:
           {{- end }}
           command: ["sh", "-c"]
           args:
-            - "node app.js {{ .Values.service.port }} http://$(POD_NAME).{{ include \"darm-ann.fullname\" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            - 'node app.js {{ .Values.service.port }} http://$(POD_NAME).{{ include "darm-ann.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}'
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
