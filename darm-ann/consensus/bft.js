@@ -44,7 +44,9 @@ class BFTNode {
     this.wal = wal; // optional write-ahead log for crash recovery
     this.height = height;
     this.validatorIds = [...validators.keys()].sort();
-    this.maxRounds = maxRounds || this.validatorIds.length + 2;
+    // Simulated rounds are bounded (n+2). With real timers a node must keep retrying: a bounded
+    // budget let misaligned nodes exhaust every round in ~2s under load and stall permanently.
+    this.maxRounds = maxRounds || (useTimers ? 1000 : this.validatorIds.length + 2);
     this.totalWeight = [...validators.values()].reduce((s, v) => s + v.weight, 0) || 1;
     // autoConnect=false lets an owner multiplex one transport across several
     // consumers (e.g. consensus + state-sync), routing messages to handle().
