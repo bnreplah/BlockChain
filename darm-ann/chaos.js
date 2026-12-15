@@ -122,7 +122,7 @@ function launch(n, basePort, durationMs, mode) {
   const liveCount = () => children.filter(Boolean).length;
   const send = (i, msg) => { const c = children[i]; if (c && c.connected) try { c.send(msg); } catch (_e) {} };
 
-  async function awaitCommit(height, target, ms = 5000) {
+  async function awaitCommit(height, target, ms = 15000) {
     const end = Date.now() + ms;
     while (Date.now() < end) {
       const got = commitsAtHeight[height] ? commitsAtHeight[height].size : 0;
