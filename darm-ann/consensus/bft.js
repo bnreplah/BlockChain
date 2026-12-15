@@ -32,6 +32,9 @@ class BFTNode {
     this.key = key;
     this.validators = validators;
     this.transport = transport;
+    if (!(typeof tauC === 'number' && tauC > 2 / 3 && tauC <= 1)) {
+      throw new Error(`tauC must be in (2/3, 1] for quorum intersection (P40), got ${tauC}`);
+    }
     this.tauC = tauC;
     this.evaluate = evaluate;
     this.onDecide = onDecide;
@@ -41,7 +44,9 @@ class BFTNode {
     this.wal = wal; // optional write-ahead log for crash recovery
     this.height = height;
     this.validatorIds = [...validators.keys()].sort();
-    this.maxRounds = maxRounds || this.validatorIds.length + 2;
+    // Simulated rounds are bounded (n+2). With real timers a node must keep retrying: a bounded
+    // budget let misaligned nodes exhaust every round in ~2s under load and stall permanently.
+    this.maxRounds = maxRounds || (useTimers ? 1000 : this.validatorIds.length + 2);
     this.totalWeight = [...validators.values()].reduce((s, v) => s + v.weight, 0) || 1;
     // autoConnect=false lets an owner multiplex one transport across several
     // consumers (e.g. consensus + state-sync), routing messages to handle().
