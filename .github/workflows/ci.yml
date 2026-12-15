@@ -65,7 +65,7 @@ jobs:
       - name: Build image
         run: docker build -t darm-ann:ci .
       - name: Run container (with token auth enabled)
-        run: docker run -d --name darm -p 3001:3001 -e DARM_MIN_AGE_MS=0 -e DARM_AUTH_TOKEN=ci-token darm-ann:ci
+        run: docker run -d --name darm -p 3001:3001 -e DARM_MIN_AGE_MS=0 -e DARM_AUTH_TOKEN=ci-token -e DARM_RATE_CAPACITY=100000 -e DARM_RATE_PER_SEC=100000 darm-ann:ci
       - name: Auth is enforced (401 without token, health/metrics open)
         run: |
           set -e
@@ -240,8 +240,12 @@ jobs:
         run: |
           set -e
           AUTH="Authorization: Bearer op"
+          # An earlier step's port-forward may still hold :3001 (and dies with the
+          # pod on restart); clear stale forwards so ours binds the port.
+          pkill -f "kubectl.*port-forward" || true; sleep 1
           kubectl -n darm-ann port-forward svc/darm-ann 3001:3001 >/tmp/pf.log 2>&1 &
-          PF=$!; sleep 5
+          PF=$!
+          for i in $(seq 1 20); do curl -sf http://localhost:3001/darm/health >/dev/null && break; sleep 1; done
           # force a durable snapshot to the PVC, note the LTM size
           curl -sf -X POST -H "$AUTH" http://localhost:3001/darm/snapshot >/dev/null
           BEFORE=$(curl -sf -H "$AUTH" http://localhost:3001/darm/state | node -e "let d='';process.stdin.on('data',x=>d+=x).on('end',()=>console.log(JSON.parse(d).tiers.LTM))")
@@ -250,16 +254,20 @@ jobs:
           # delete the pod; the StatefulSet recreates it on the SAME PVC
           kubectl -n darm-ann delete pod darm-ann-0 --wait=true
           kubectl -n darm-ann rollout status statefulset/darm-ann --timeout=180s
+          pkill -f "kubectl.*port-forward" || true; sleep 1
           kubectl -n darm-ann port-forward svc/darm-ann 3001:3001 >/tmp/pf2.log 2>&1 &
-          PF2=$!; sleep 6
+          PF2=$!
+          for i in $(seq 1 30); do curl -sf http://localhost:3001/darm/health >/dev/null && break; sleep 1; done
           AFTER=$(curl -sf -H "$AUTH" http://localhost:3001/darm/state | node -e "let d='';process.stdin.on('data',x=>d+=x).on('end',()=>console.log(JSON.parse(d).tiers.LTM))")
           echo "LTM after restart (restored from PVC): $AFTER"; test "$AFTER" = "$BEFORE"
           kill $PF2 || true
       - name: Run the integration suite against the in-cluster service
         run: |
           set -e
+          pkill -f "kubectl.*port-forward" || true; sleep 1
           kubectl -n darm-ann port-forward svc/darm-ann 3001:3001 >/tmp/pf3.log 2>&1 &
-          PF3=$!; sleep 5
+          PF3=$!
+          for i in $(seq 1 20); do curl -sf http://localhost:3001/darm/health >/dev/null && break; sleep 1; done
           # Point the harness's helpers at the forwarded service. The suite spins
           # its own extra servers for restore/rate-limit cases; the in-cluster pod
           # is exercised by the smoke steps above, so here we run a focused check.
