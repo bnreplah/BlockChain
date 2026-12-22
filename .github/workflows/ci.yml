@@ -52,8 +52,15 @@ jobs:
       - name: Lint Helm charts (model + agents)
         run: |
           curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
-          helm lint deploy/helm/darm-ann
-          helm template darm deploy/helm/darm-ann >/dev/null && echo "model chart OK"
+          helm lint deploy/helm/darm-ann --set tokens.existingSecret=t
+          helm template darm deploy/helm/darm-ann -f deploy/helm/darm-ann/values-staging.yaml > /tmp/staging.yaml
+          test "$(grep -c 'name: darm-tokens, key:' /tmp/staging.yaml)" = 2   # the named Secret is really used
+          ! grep -q '^kind: Secret' /tmp/staging.yaml
+          helm template darm deploy/helm/darm-ann --set tokens.api=a:operator --set tokens.cluster=c | grep -q '^kind: Secret'
+          # No usable default and no public placeholder: both must fail to render.
+          if helm template darm deploy/helm/darm-ann >/dev/null 2>&1; then echo "::error::chart installs without tokens"; exit 1; fi
+          if helm template darm deploy/helm/darm-ann --set tokens.api=change-me-operator:operator --set tokens.cluster=c >/dev/null 2>&1; then echo "::error::chart accepts placeholder tokens"; exit 1; fi
+          echo "model chart OK"
           helm lint deploy/helm/darm-agents
           helm template agents deploy/helm/darm-agents --set tailscale.authKey=test --set auth.token=t >/dev/null && echo "agents chart OK"
 

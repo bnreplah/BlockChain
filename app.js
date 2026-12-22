@@ -24,6 +24,11 @@ const AuditLog = require('./darm-ann/auditLog');
 const darmTokenScopes = rbac.buildTokenScopes({ authToken: process.env.DARM_AUTH_TOKEN || '', tokensSpec: process.env.DARM_TOKENS || '' });
 // Inter-node cluster token is accepted as operator scope (gossip/state-sync).
 if (process.env.DARM_CLUSTER_TOKEN) darmTokenScopes.set(process.env.DARM_CLUSTER_TOKEN, 'operator');
+// These placeholders shipped as defaults in older manifests, so everyone knows them.
+if ([...darmTokenScopes.keys()].some((t) => t.startsWith('change-me'))) {
+    console.error("[DARM-ANN] refusing to start: a change-me placeholder token is configured. Set real tokens, e.g. from `openssl rand -hex 32`.");
+    process.exit(1);
+}
 // Open paths: probes, scrape, alerts webhook, and the static UI pages (the
 // pages themselves load data via authenticated XHR, so serving the HTML is safe).
 const DARM_OPEN_PATHS = new Set(['/darm/health', '/darm/ready', '/darm/version', '/darm/metrics', '/darm/alerts', '/darm/monitor', '/darm/dashboard', '/darm/docs', '/darm/openapi.yaml']);
@@ -70,7 +75,7 @@ const uuid = require('crypto-random-string');//creates a unique id of mathematic
 process.env.REFRESH_TOKEN = uuid(64).toString();//sets the refresh token at the start of the application
 const port = process.argv[2];//gets the port from the second argument of the start command
 const currentNodeUrl = process.argv[3];//gets the currentNodeUrl as the third argument of the start command
-const rp = require('request-promise');//allows for promises ( compatible with wix )
+const rp = require('./darm-ann/network/httpJson');//JSON requests to other nodes (replaces the deprecated request-promise)
 //establish Chain
 const Chain = require('./structures/Chain');//a link list data structure alternative to using an array for the block chain
 

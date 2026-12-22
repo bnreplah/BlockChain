@@ -46,7 +46,8 @@ docker compose up --build   # 3-node cluster + Prometheus + Grafana dashboards
 Kubernetes (StatefulSet + Services + Secret + ServiceMonitor) and a Helm chart
 live in [`deploy/`](deploy/README.md):
 `kubectl apply -f deploy/k8s/darm-ann.yaml` or
-`helm install darm deploy/helm/darm-ann`.
+`helm install darm deploy/helm/darm-ann --set tokens.existingSecret=darm-tokens`
+(create the token Secret first, see [deploy/README.md](deploy/README.md)).
 
 CI (`.github/workflows/ci.yml`) runs the test suite, the consensus/RSM
 smoke runs, a Docker image build + `/darm/health` smoke, and a `docker compose`

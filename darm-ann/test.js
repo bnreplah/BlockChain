@@ -560,7 +560,7 @@ section('consensus/wal (crash recovery)');
 {
   const WAL = require('./consensus/wal');
   const { InProcessBus } = require('./consensus/transport');
-  const { BFTNode } = require('./consensus/bft');
+  const { BFTNode, valueId } = require('./consensus/bft');
   const ValidatorKey = require('./consensus/validatorKey');
   test('WAL append + replay round-trips', () => {
     const w = new WAL();
@@ -576,18 +576,20 @@ section('consensus/wal (crash recovery)');
     // Simulate a pre-crash node that entered round 0 and precommitted the value.
     wal.append({ t: 'ENTER', round: 0, height: 0, node: 'v0' });
     wal.append({ t: 'PREVOTE', round: 0, height: 0, node: 'v0', choice: 'value' });
-    wal.append({ t: 'PRECOMMIT', round: 0, height: 0, node: 'v0', choice: 'value' });
+    const value = { claim_id: 'tcp' };
+    wal.append({ t: 'PRECOMMIT', round: 0, height: 0, node: 'v0', choice: 'value', value_id: valueId(value), value, pol: [] });
     // Restart: a fresh node whose policy would now vote NO.
     const node = new BFTNode({ nodeId: 'v0', key, validators, transport: new InProcessBus(), tauC: 0.67, evaluate: () => ({ vote: 'NO', score: 0.1 }), wal });
     const rec = node.recoverFromWAL();
     assert.ok(rec.recovered && rec.locked, 'should recover a lock');
     // Because it is locked, a prevote in a later round must still choose 'value'.
-    node.value = { claim_id: 'tcp' };
-    let sent = null;
-    node.transport.broadcast = (_f, m) => { if (m.type === 'PREVOTE') sent = m.choice; };
-    node.handle = BFTNode.prototype.handle.bind(node);
-    node._doPrevote(1);
-    assert.strictEqual(sent, 'value', 'locked node must keep prevoting value (no equivocation)');
+    // Even when handed a different input, and although its policy now says NO.
+    const sent = [];
+    node.transport.broadcast = (_f, m) => { if (m.type === 'PREVOTE') sent.push(m); };
+    node.start({ claim_id: 'something-else' });
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].value_id, valueId(value), 'locked node must keep prevoting its value (no equivocation)');
+    assert.strictEqual(sent[0].round, 1, 'and only in a round it has not voted in');
   });
 }
 
@@ -703,7 +705,7 @@ section('consensus/bft fault injection');
 section('consensus/bft Byzantine equivocation');
 {
   const { InProcessBus } = require('./consensus/transport');
-  const { BFTNode, runConsensusRound } = require('./consensus/bft');
+  const { BFTNode, runConsensusRound, signMessage, valueId } = require('./consensus/bft');
   const ValidatorKey = require('./consensus/validatorKey');
   const BVAS = require('./engine/bvas');
 
@@ -725,16 +727,16 @@ section('consensus/bft Byzantine equivocation');
     c.bus.pump();
     // v1 (Byzantine) sends a SECOND, differently-scored prevote for the same round.
     const vIdx = 1;
-    const dup = { claim_id: 'equiv', node_id: 'v1', vote: 'YES', vote_score: 0.123456, publicKey: c.keys[vIdx].publicKeyB64 };
+    const id = valueId({ claim_id: 'equiv' });
+    const dup = { claim_id: 'equiv', value_id: id, node_id: 'v1', vote: 'YES', vote_score: 0.123456, publicKey: c.keys[vIdx].publicKeyB64 };
     dup.signature = c.keys[vIdx].sign(BVAS.canonicalVoteBytes(dup));
-    c.nodes.forEach((nd) => nd.handle({ type: 'PREVOTE', round: 0, claim_id: 'equiv', from: 'v1', choice: 'value', vote: dup }));
+    c.nodes.forEach((nd) => nd.handle({ ...signMessage(c.keys[vIdx], { type: 'PREVOTE', height: 0, round: 0, value_id: id, from: 'v1' }), vote: dup }));
     c.bus.pump();
     // Each honest node's round-0 prevote tally has exactly ONE entry for v1.
     for (const nd of c.nodes) {
       const rs = nd.rounds.get(0);
-      if (rs) assert.ok(!rs.prevotes.has('v1') || [...rs.prevotes.keys()].filter((k) => k === 'v1').length === 1, 'v1 counted at most once');
+      assert.notStrictEqual(rs.prevotes.get('v1').vote.vote_score, 0.123456, 'the first vote stands; the second is not counted');
     }
-    assert.ok(true);
   });
 
   test('safety: f Byzantine equivocators cannot forge a quorum (4 honest of 7 < 2/3)', () => {
@@ -761,10 +763,11 @@ section('consensus/bft Byzantine equivocation');
     forged.signature = c.keys[4].sign(BVAS.canonicalVoteBytes(forged));
     const target = c.nodes[0];
     target.start({ claim_id: 'x' });
-    target.handle({ type: 'PREVOTE', round: 0, claim_id: 'x', from: 'v2', choice: 'value', vote: forged });
+    const id = valueId({ claim_id: 'x' });
+    target.handle({ ...signMessage(c.keys[4], { type: 'PREVOTE', height: 0, round: 0, value_id: id, from: 'v2' }), vote: forged });
     const rs = target.rounds.get(0);
     // v2's slot must not be filled by a key that isn't v2's registered key.
-    assert.ok(!rs || !rs.prevotes.has('v2') || rs.prevotes.get('v2') === 'nil', 'identity-mismatched vote rejected');
+    assert.ok(!rs.prevotes.has('v2'), 'identity-mismatched vote rejected');
   });
 }
 
@@ -1505,7 +1508,7 @@ section('metrics (Prometheus exposition)');
 section('consensus/bft round catch-up (restart / lag)');
 {
   const { InProcessBus } = require('./consensus/transport');
-  const { BFTNode } = require('./consensus/bft');
+  const { BFTNode, signMessage, valueId } = require('./consensus/bft');
   const ValidatorKey = require('./consensus/validatorKey');
   const BVAS = require('./engine/bvas');
 
@@ -1518,15 +1521,14 @@ section('consensus/bft round catch-up (restart / lag)');
     node.start({ claim_id: 'c' });
     return { node, keys };
   }
-  const signedPrecommit = (keys, i, round) => {
-    const m = { type: 'PRECOMMIT', round, claim_id: 'c', from: `v${i}`, choice: 'value' };
-    m.sig = keys[i].sign(Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round, claim_id: 'c', from: m.from, choice: 'value' })));
-    return m;
-  };
-  const signedValuePrevote = (keys, i, round) => {
-    const vote = { claim_id: 'c', node_id: `v${i}`, vote: 'YES', vote_score: 0.9, publicKey: keys[i].publicKeyB64 };
+  const C = valueId({ claim_id: 'c' });
+  const signedPrecommit = (keys, i, round, value_id = C, height = 0) => signMessage(keys[i], { type: 'PRECOMMIT', height, round, value_id, from: `v${i}` });
+  const signedNilPrevote = (keys, i, round, height = 0) => ({ ...signMessage(keys[i], { type: 'PREVOTE', height, round, value_id: null, from: `v${i}` }), vote: null });
+  const signedValuePrevote = (keys, i, round, value = { claim_id: 'c' }, height = 0) => {
+    const value_id = valueId(value);
+    const vote = { claim_id: value.claim_id, value_id, node_id: `v${i}`, vote: 'YES', vote_score: 0.9, publicKey: keys[i].publicKeyB64 };
     vote.signature = keys[i].sign(BVAS.canonicalVoteBytes(vote));
-    return { type: 'PREVOTE', round, claim_id: 'c', from: `v${i}`, choice: 'value', vote };
+    return { ...signMessage(keys[i], { type: 'PREVOTE', height, round, value_id, from: `v${i}` }), vote };
   };
 
   test('a lagging node jumps to the round that f+1 distinct validators have authentically reached', () => {
@@ -1555,17 +1557,18 @@ section('consensus/bft round catch-up (restart / lag)');
     assert.strictEqual(node.round, 0, 'a single sender, repeated, is still one validator');
   });
 
-  test('unsigned nil prevotes and forged signatures never count toward a skip', () => {
+  test('unsigned or forged messages never count toward a skip; signed nil prevotes do', () => {
     const { node, keys } = lagging();
-    for (const i of [1, 2, 3, 4]) node.handle({ type: 'PREVOTE', round: 5, claim_id: 'c', from: `v${i}`, choice: 'nil' });
     const forger = new ValidatorKey();
     for (const i of [1, 2, 3, 4]) {
-      const m = { type: 'PRECOMMIT', round: 5, claim_id: 'c', from: `v${i}`, choice: 'value' };
-      m.sig = forger.sign(Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round: 5, claim_id: 'c', from: m.from, choice: 'value' })));
-      node.handle(m);
+      const { sig, ...unsigned } = signedNilPrevote(keys, i, 5);
+      node.handle(unsigned);
+      node.handle(signMessage(forger, { type: 'PRECOMMIT', height: 0, round: 5, value_id: C, from: `v${i}` }));
     }
-    node.handle({ type: 'PRECOMMIT', round: 5, claim_id: 'c', from: 'not-a-validator', choice: 'value', sig: 'x' });
+    node.handle(signMessage(forger, { type: 'PRECOMMIT', height: 0, round: 5, value_id: C, from: 'not-a-validator' }));
     assert.strictEqual(node.round, 0, 'spoofed or unauthenticated messages must not move the node');
+    for (const i of [1, 2, 3]) node.handle(signedNilPrevote(keys, i, 5));
+    assert.strictEqual(node.round, 5, 'an authentic nil vote is evidence of a round like any other');
   });
 
   test('future-round memory is bounded: far-away rounds are ignored and repeats are not stored twice', () => {
@@ -1594,16 +1597,16 @@ section('consensus/bft round catch-up (restart / lag)');
     assert.ok(!node.rounds.has(1) || !node.rounds.get(1).precommits.has('v4'), 'round 1 is behind us');
   });
 
-  test('messages about a different claim never move or fill the buffer (stale attempts at the same height)', () => {
+  test('messages for another height never move, fill the buffer or reach a tally', () => {
     const { node, keys } = lagging();
-    const other = (i, round) => {
-      const m = { type: 'PRECOMMIT', round, claim_id: 'an-earlier-attempt', from: `v${i}`, choice: 'value' };
-      m.sig = keys[i].sign(Buffer.from(JSON.stringify({ type: 'PRECOMMIT', round, claim_id: 'an-earlier-attempt', from: m.from, choice: 'value' })));
-      return m;
-    };
-    for (const i of [1, 2, 3, 4, 5, 6]) node.handle(other(i, 8));
-    assert.strictEqual(node.round, 0, 'authentic but about another claim: no skip');
-    assert.strictEqual(node._future.size, 0, 'and not buffered either');
+    for (const i of [1, 2, 3, 4, 5, 6]) {
+      node.handle(signedPrecommit(keys, i, 8, C, 1));
+      node.handle(signedPrecommit(keys, i, 0, C, 1));
+      node.handle({ ...signedPrecommit(keys, i, 0, C, 1), height: 0 }); // relabelled: the signature no longer fits
+    }
+    assert.strictEqual(node.round, 0);
+    assert.strictEqual(node._future.size, 0);
+    assert.ok(!node.decided && node.rounds.get(0).precommits.size === 0);
   });
 
   test('a node that has not started yet remembers nothing and cannot be skipped', () => {
@@ -1615,6 +1618,134 @@ section('consensus/bft round catch-up (restart / lag)');
     assert.strictEqual(node._future.size, 0);
     node.start({ claim_id: 'c' });
     assert.strictEqual(node.round, 0, 'starting begins at round 0 as before');
+  });
+
+  // ── value binding, tallies, proof-of-lock ──
+  const X = { claim_id: 'c', text: 'x' };
+  const Y = { claim_id: 'c', text: 'y' }; // same claim_id, different contents
+  const propose = (keys, node, round, value, extra = {}) => {
+    const from = node.proposerFor(round);
+    return { ...signMessage(keys[Number(from.slice(1))], { type: 'PROPOSE', height: 0, round, value_id: valueId(value), valid_round: -1, from, ...extra.signed }), value, pol: [], ...extra.body };
+  };
+
+  test('value ids do not depend on key order, and differ when contents differ under one claim_id', () => {
+    assert.strictEqual(valueId({ a: 1, b: { c: 2, d: 3 } }), valueId({ b: { d: 3, c: 2 }, a: 1 }));
+    assert.notStrictEqual(valueId(X), valueId(Y));
+    assert.strictEqual(valueId({ e: Float32Array.from([1, 2]) }), valueId(JSON.parse(JSON.stringify({ e: Float32Array.from([1, 2]) }))));
+  });
+
+  test('precommits for different values never add up to a quorum', () => {
+    const { node, keys } = lagging();
+    for (const i of [1, 2, 3]) node.handle(signedPrecommit(keys, i, 0));
+    for (const i of [4, 5, 6]) node.handle(signedPrecommit(keys, i, 0, valueId(Y)));
+    assert.ok(!node.decided, '3 + 3 of 7 is not 5 of 7 for anything');
+  });
+
+  test('prevotes for different values never add up to a quorum', () => {
+    const { node, keys } = lagging(); // node's own prevote is for {claim_id:c}
+    for (const i of [1, 2]) node.handle(signedValuePrevote(keys, i, 0));
+    for (const i of [3, 4, 5]) node.handle(signedValuePrevote(keys, i, 0, Y));
+    assert.ok(!node.locked);
+    node.handle(signedValuePrevote(keys, 6, 0));
+    assert.ok(!node.locked, 'four matching votes of seven are still short');
+  });
+
+  test('a proposal whose contents differ from the signed id is rejected', () => {
+    const { node, keys } = lagging();
+    for (const i of [1, 2, 3]) node.handle(signedPrecommit(keys, i, 1)); // move to round 1, led by v1
+    node.handle({ ...propose(keys, node, 1, X), value: Y });
+    assert.strictEqual(node.rounds.get(1).proposal, null);
+    node.handle(propose(keys, node, 1, X));
+    assert.strictEqual(node.rounds.get(1).proposal.id, valueId(X));
+  });
+
+  test('a precommit quorum for a value we never received waits for its contents', () => {
+    const keys = Array.from({ length: 7 }, () => new ValidatorKey());
+    const validators = new Map(keys.map((k, i) => [`v${i}`, { publicKeyB64: k.publicKeyB64, weight: 1 }]));
+    let got = null;
+    const node = new BFTNode({ nodeId: 'v3', key: keys[3], validators, transport: new InProcessBus(), tauC: 0.67, evaluate: () => ({ vote: 'YES', score: 0.9 }), onDecide: (r) => { got = r; } });
+    node.start({ claim_id: 'mine' });
+    for (const i of [0, 1, 2, 4, 5]) node.handle(signedPrecommit(keys, i, 0, valueId(X)));
+    assert.strictEqual(got, null, 'must not report a decision on unknown contents, nor on its own input');
+    node.onTimeout(); node.onTimeout(); node.onTimeout(); // moves on to round 1 meanwhile
+    assert.strictEqual(node.round, 1);
+    node.handle(propose(keys, node, 0, X));
+    assert.deepStrictEqual(got.value, X, 'the late proposal completes the round-0 decision');
+  });
+
+  test('a commit quorum completed by a late precommit from a past round still decides', () => {
+    const { node, keys } = lagging();
+    for (const i of [1, 2, 3, 4]) node.handle(signedPrecommit(keys, i, 0));
+    node.onTimeout(); node.onTimeout();
+    assert.strictEqual(node.round, 1);
+    node.handle(signedPrecommit(keys, 5, 0));
+    assert.ok(node.decided);
+  });
+
+  // Lock v0 on {claim_id:c} at round 0, then bring it to `round`.
+  function lockedAt(round) {
+    const { node, keys } = lagging();
+    for (const i of [1, 2, 3, 4]) node.handle(signedValuePrevote(keys, i, 0));
+    assert.deepStrictEqual(node.locked, { round: 0, id: C });
+    while (node.round < round) node.onTimeout();
+    return { node, keys, vote: () => node.rounds.get(round).prevotes.get('v0').value_id };
+  }
+  const pol = (keys, ids, round, value) => ids.map((i) => { const { vote, ...m } = signedValuePrevote(keys, i, round, value); return m; });
+
+  test('a locked node does not move to another value without a proof-of-lock', () => {
+    const { node, keys, vote } = lockedAt(2);
+    node.handle(propose(keys, node, 2, Y));
+    assert.strictEqual(vote(), C);
+  });
+
+  test('a valid proof-of-lock from a later round releases the lock (liveness)', () => {
+    const { node, keys, vote } = lockedAt(2);
+    node.handle(propose(keys, node, 2, Y, { signed: { valid_round: 1 }, body: { pol: pol(keys, [1, 2, 3, 4, 5], 1, Y) } }));
+    assert.strictEqual(vote(), valueId(Y));
+  });
+
+  test('forged, short, padded or mismatched proofs-of-lock are rejected', () => {
+    for (const make of [
+      (k) => pol(k, [1, 2, 3, 4], 1, Y), // below quorum
+      (k) => pol(k, [1, 1, 1, 1, 1], 1, Y), // one validator, repeated
+      (k) => pol(k, [1, 2, 3, 4, 5], 0, Y), // other round
+      (k) => pol(k, [1, 2, 3, 4, 5], 1, X), // other value
+      (k) => pol(k, [1, 2, 3, 4, 5], 1, Y).map((m, i) => (i ? m : { ...m, sig: 'AAAA' })),
+      () => null,
+    ]) {
+      const { node, keys } = lockedAt(2);
+      node.handle(propose(keys, node, 2, Y, { signed: { valid_round: 1 }, body: { pol: make(keys) } }));
+      assert.strictEqual(node.rounds.get(2).proposal, null);
+    }
+  });
+
+  test('a value that won prevotes is re-proposed with a proof other nodes accept', () => {
+    const { node, keys } = lockedAt(6);
+    const sent = [];
+    node.transport.broadcast = (_f, m) => sent.push(m);
+    while (node.round < 7) node.onTimeout(); // round 7 is v0's turn again
+    const p = sent.find((m) => m.type === 'PROPOSE');
+    assert.strictEqual(p.value_id, C);
+    assert.strictEqual(p.valid_round, 0);
+    const other = new BFTNode({ nodeId: 'v5', key: keys[5], validators: node.validators, transport: new InProcessBus(), tauC: 0.67, evaluate: () => ({ vote: 'YES', score: 0.9 }) });
+    assert.ok(other._verifyPol(p.pol, C, 0));
+  });
+
+  test('malformed messages and a throwing evaluator are survived', () => {
+    const { node, keys } = lagging();
+    for (const m of [null, 1, {}, { type: 'PREVOTE' }, { type: 'PRECOMMIT', height: 0, round: 0 }, { type: 'PROPOSE', height: 0, round: 0, from: 'v0', value_id: {} }, { type: 'PRECOMMIT', height: 0, round: 0.5, from: 'v1', value_id: C }, { type: 'nope', height: 0, round: 0, from: 'v1' }]) node.handle(m);
+    node.evaluate = () => { throw new Error('boom'); };
+    for (const i of [1, 2, 3]) node.handle(signedPrecommit(keys, i, 1));
+    node.handle(propose(keys, node, 1, X));
+    assert.strictEqual(node.rounds.get(1).prevotes.get('v0').value_id, null, 'cannot judge it: votes nil');
+  });
+
+  test('vote evidence is bound to the contents voted on', () => {
+    const { vote } = signedValuePrevote([new ValidatorKey()], 0, 0, X);
+    assert.ok(BVAS.verifyVote(vote));
+    assert.ok(!BVAS.verifyVote({ ...vote, value_id: valueId(Y) }));
+    const { value_id, ...stripped } = vote;
+    assert.ok(!BVAS.verifyVote(stripped));
   });
 }
 
@@ -1755,6 +1886,48 @@ section('fabric/compute (CPU+GPU pooling, P39 admission model, τ_c tallies)');
   });
 }
 
+// ───────────────────────── consensus timers ─────────────────────────
+async function timerTest() {
+  section('consensus/bft timers (a node must never be left without one)');
+  const { InProcessBus } = require('./consensus/transport');
+  const { BFTNode, signMessage, valueId } = require('./consensus/bft');
+  const ValidatorKey = require('./consensus/validatorKey');
+  const BVAS = require('./engine/bvas');
+  const value = { claim_id: 't' };
+  const id = valueId(value);
+  const make = (nodeId) => {
+    const keys = Array.from({ length: 7 }, () => new ValidatorKey());
+    const validators = new Map(keys.map((k, i) => [`v${i}`, { publicKeyB64: k.publicKeyB64, weight: 1 }]));
+    return { keys, node: new BFTNode({ nodeId, key: keys[Number(nodeId.slice(1))], validators, transport: new InProcessBus(), tauC: 0.67, useTimers: true, timeoutMs: 10, evaluate: () => ({ vote: 'YES', score: 0.9 }) }) };
+  };
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const leader = make('v0').node; // proposes, hears nobody
+  leader.start(value);
+  await wait(300);
+  test('a leader that hears nobody still rotates (its own prevote must not kill its timer)', () => {
+    assert.ok(leader.round >= 2, `stuck in round ${leader.round}`);
+  });
+  leader.stop();
+
+  const { keys, node } = make('v3');
+  node.start(value);
+  for (const i of [1, 2, 4, 5]) {
+    const vote = { claim_id: 't', value_id: id, node_id: `v${i}`, vote: 'YES', vote_score: 0.9, publicKey: keys[i].publicKeyB64 };
+    vote.signature = keys[i].sign(BVAS.canonicalVoteBytes(vote));
+    node.handle({ ...signMessage(keys[i], { type: 'PREVOTE', height: 0, round: 0, value_id: id, from: `v${i}` }), vote });
+  }
+  // The leader's proposal arrives last: our own prevote completes the quorum.
+  node.handle({ ...signMessage(keys[0], { type: 'PROPOSE', height: 0, round: 0, value_id: id, valid_round: -1, from: 'v0' }), value, pol: [] });
+  const lockedNow = !!node.locked;
+  await wait(300);
+  test('a node whose own prevote completes the quorum still times out of precommit', () => {
+    assert.ok(lockedNow, 'precondition: it precommitted at once');
+    assert.ok(node.round >= 2, `stuck in round ${node.round}`);
+  });
+  node.stop();
+}
+
 // ───────────────────────── consensus over real TCP sockets ─────────────────────────
 async function tcpTest() {
   section('consensus/bft over real TCP (multi-socket)');
@@ -1781,6 +1954,46 @@ async function tcpTest() {
   transports.forEach((t) => t.close());
   test('reaches commit across 4 nodes over TCP', () => {
     assert.ok(decided >= Math.ceil((2 * N) / 3), `only ${decided}/${N} committed`);
+  });
+}
+
+async function httpJsonTest() {
+  section('network/httpJson (node-to-node HTTP client)');
+  const http = require('http');
+  const httpJson = require('./network/httpJson');
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => { b += d; }).on('end', () => {
+      seen.push({ url: req.url, method: req.method, auth: req.headers.authorization, body: b });
+      if (req.url === '/redirect') { res.writeHead(307, { Location: '/stolen' }); return res.end(); }
+      if (req.url === '/hang') return undefined;
+      if (req.url === '/fail') { res.statusCode = 503; return res.end('{}'); }
+      return res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const outcome = (o) => httpJson(o).then((v) => ({ v }), (e) => ({ e }));
+  const headers = { Authorization: 'Bearer t' };
+  const ok = await outcome({ uri: `${base}/a`, method: 'POST', headers, body: { x: 1 } });
+  const fail = await outcome({ uri: `${base}/fail` });
+  const redirect = await outcome({ uri: `${base}/redirect`, method: 'POST', headers, body: {} });
+  const hang = await outcome({ uri: `${base}/hang`, timeoutMs: 100 });
+  const scheme = await outcome({ uri: 'data:application/json,{}' });
+  srv.closeAllConnections();
+  srv.close();
+  test('sends and parses JSON, with headers', () => {
+    assert.deepStrictEqual(ok.v, { ok: true });
+    assert.deepStrictEqual(seen[0], { url: '/a', method: 'POST', auth: 'Bearer t', body: '{"x":1}' });
+  });
+  test('rejects error statuses, timeouts and non-HTTP schemes', () => {
+    assert.strictEqual(fail.e.statusCode, 503);
+    assert.ok(hang.e && scheme.e);
+  });
+  test('never follows a redirect (a peer cannot bounce the cluster token elsewhere)', () => {
+    assert.strictEqual(redirect.e.statusCode, 307);
+    assert.ok(!seen.some((r) => r.url === '/stolen'));
   });
 }
 
@@ -1815,11 +2028,13 @@ async function mtlsTest() {
   });
 }
 
-tcpTest()
+timerTest()
+  .then(tcpTest)
   .catch((e) => {
     failed += 1;
     console.log('  ✗ TCP consensus threw\n      ' + e.message);
   })
+  .then(() => httpJsonTest())
   .then(() => mtlsTest())
   .catch((e) => {
     failed += 1;
