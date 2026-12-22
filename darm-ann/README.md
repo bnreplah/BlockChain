@@ -134,6 +134,14 @@ choice, precommit/lock, decision) to a **write-ahead log** (`consensus/wal.js`)
 *before* acting. After a crash, `recoverFromWAL()` restores the locked value and
 round so the node cannot equivocate (prevote a conflicting value) on restart.
 
+### What a consensus signature covers
+
+Every message, nil votes included, is signed over its type, height, round, sender and the
+SHA-256 of the value (wire format v2, `darm-bft/2`). Votes are tallied per value, so votes
+for different values, heights or rounds never combine. A locked node moves to another value
+only on a verified proof-of-lock. Validators on the older format are ignored, so upgrade a
+cluster's validators together.
+
 ### Dynamic validator-set membership
 
 Validators can join/leave at runtime; changes apply at the next consolidation
@@ -454,5 +462,5 @@ new DarmAnn({ config: { cdcp: { tauC: 0.80, tMinAgeMs: 0 } } });
 - The BFT here is a multi-round, leader-rotating, Byzantine-safe protocol with
   value-locking (quorum-intersection safety + liveness under faulty leaders).
   It is a working proof of concept rather than a hardened production consensus
-  client (no persistence of consensus WAL, no dynamic validator-set changes,
-  fixed timeouts) — those are the natural next hardening steps.
+  client: a node that misses a decision catches up by state-sync, not from a commit
+  certificate, and equivocation is tolerated but not reported or punished.

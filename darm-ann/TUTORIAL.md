@@ -185,10 +185,13 @@ state — no restart required.
 
 ```bash
 docker build -t darm-ann:latest .
+kubectl create namespace darm-ann
+kubectl -n darm-ann create secret generic darm-tokens \
+  --from-literal=DARM_TOKENS="$(openssl rand -hex 32):operator,$(openssl rand -hex 32):read" \
+  --from-literal=DARM_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 helm install darm deploy/helm/darm-ann \
-  --namespace darm-ann --create-namespace \
-  --set-string 'tokens.api=ops-secret:operator\,read-secret:read' \
-  --set tokens.cluster="cluster-secret"
+  --namespace darm-ann \
+  --set tokens.existingSecret=darm-tokens
 ```
 
 A StatefulSet gives each pod stable identity + a PVC for its LTM snapshot;

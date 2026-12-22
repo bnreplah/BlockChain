@@ -3,6 +3,29 @@
 All notable changes to the DARM-ANN implementation in this repository.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased] — BFT message binding, no default tokens, dependency cleanup
+
+- **BREAKING (consensus wire format v2).** Every BFT message, nil votes included, is now
+  signed over type, height, round, sender and the SHA-256 of the value; tallies are per
+  value. Before, the signature covered only a caller-supplied `claim_id` (undefined in the
+  cluster/RSM harnesses), so votes for different values or heights could be combined, and a
+  leader could send different contents under one id. v1 peers are ignored: upgrade all
+  validators of a cluster together. The in-process CDCP path needs no action.
+- **Locking** follows Tendermint: a locked node changes value only on a verified
+  proof-of-lock. The lock and its proof are stored in the WAL, and a recovered node resumes
+  in a round it has not voted in.
+- **Liveness fix:** a node whose own vote completed a quorum, and any round's proposer,
+  overwrote its live timer with a dead one and could wait forever. Late precommits from past
+  rounds now count, and round timeouts grow (to 5x).
+- A decision reports the `value` agreed on, and waits for its contents if they are missing.
+- **BREAKING (deploy).** No default API tokens. The Helm chart fails without
+  `tokens.existingSecret` or explicit tokens; the plain manifest no longer contains a Secret;
+  the app refuses `change-me-*`. `tokens.existingSecret`, used by `values-staging.yaml`, was
+  ignored by the chart, so such installs ran with the public placeholders: **rotate them**.
+- **Dependencies:** removed unused `eccrypto-js`, deprecated `request-promise` (now a small
+  `fetch` helper with timeouts that never follows redirects) and `nodemon` (`node --watch`);
+  updated `express` and `crypto-js`. `npm audit`: 25 production findings → 0. Needs Node 20+.
+
 ## [Unreleased] — Compute pooling and paper alignment
 
 - **CPU + GPU compute pooling** (`fabric/compute.js`): `capability.compute`
