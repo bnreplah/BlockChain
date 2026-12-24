@@ -41,9 +41,12 @@ spec:
             - { name: DARM_RATE_PER_SEC, value: {{ .Values.config.ratePerSec | quote }} }
             - { name: DARM_AUTOREMEDIATE, value: {{ .Values.config.autoRemediate | quote }} }
             - name: DARM_TOKENS
-              valueFrom: { secretKeyRef: { name: {{ include "darm-ann.fullname" . }}-tokens, key: DARM_TOKENS } }
+              valueFrom: { secretKeyRef: { name: {{ include "darm-ann.tokensSecret" . }}, key: DARM_TOKENS } }
             - name: DARM_CLUSTER_TOKEN
-              valueFrom: { secretKeyRef: { name: {{ include "darm-ann.fullname" . }}-tokens, key: DARM_CLUSTER_TOKEN } }
+              valueFrom: { secretKeyRef: { name: {{ include "darm-ann.tokensSecret" . }}, key: DARM_CLUSTER_TOKEN } }
+            # Optional: lets Alertmanager POST /darm/alerts and nothing else.
+            - name: DARM_ALERT_TOKEN
+              valueFrom: { secretKeyRef: { name: {{ include "darm-ann.tokensSecret" . }}, key: DARM_ALERT_TOKEN, optional: true } }
           readinessProbe:
             httpGet: { path: /darm/ready, port: http }
             initialDelaySeconds: 5

@@ -1,24 +1,17 @@
 # DARM-ANN on Kubernetes — plain manifests (no Helm required).
+# The tokens are NOT in this file. Create them first (pods wait until the Secret exists):
+#   kubectl create namespace darm-ann
+#   kubectl -n darm-ann create secret generic darm-tokens \
+#     --from-literal=DARM_TOKENS="$(openssl rand -hex 32):operator,$(openssl rand -hex 32):read" \
+#     --from-literal=DARM_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 #   kubectl apply -f deploy/k8s/darm-ann.yaml
 # A 3-replica StatefulSet (stable identity + per-pod PVC for the LTM snapshot),
-# a headless Service for peer addressing, a client Service, a Secret holding the
-# API/cluster tokens, and a Prometheus ServiceMonitor for scraping /darm/metrics.
+# a headless Service for peer addressing, a client Service, and a Prometheus ServiceMonitor for scraping /darm/metrics.
 ---
 apiVersion: v1
 kind: Namespace
 metadata:
   name: darm-ann
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: darm-tokens
-  namespace: darm-ann
-type: Opaque
-stringData:
-  # Replace these before applying. Operator + read-only + inter-node tokens.
-  DARM_TOKENS: "change-me-operator:operator,change-me-read:read"
-  DARM_CLUSTER_TOKEN: "change-me-cluster"
 ---
 apiVersion: v1
 kind: Service

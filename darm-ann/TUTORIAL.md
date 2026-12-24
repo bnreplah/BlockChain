@@ -27,7 +27,7 @@ is *collectively validated*, not just asserted.
 ## 1. One node, no Docker
 
 ```bash
-node app.js 3001 http://localhost:3001
+DARM_ALLOW_ANONYMOUS=1 node app.js 3001 http://localhost:3001   # dev only: no auth, loopback
 ```
 
 Open two things in a browser:
@@ -104,7 +104,7 @@ curl -s "http://localhost:3001/darm/navigate?q=TLS%201.3%20forward%20secrecy&ste
 ## 2. Three nodes with Docker (cluster + dashboards + monitoring)
 
 ```bash
-docker compose up --build
+sh deploy/test-deploy.sh
 ```
 
 | URL | What |
@@ -148,13 +148,14 @@ node darm-ann/cli.js --port 3001 validators
 ## 4. Turn on security (production)
 
 ```bash
-DARM_TOKENS="ops-secret:operator,read-secret:read" \
+DARM_TOKENS="$(openssl rand -hex 32):operator" \
 DARM_RATE_CAPACITY=120 DARM_RATE_PER_SEC=60 \
 DARM_AUDIT_FILE=./data/audit.log \
 node app.js 3001 http://localhost:3001
 ```
 
-- `read` tokens can GET; mutations need an `operator` token.
+- A node without a token refuses to start.
+- `read` tokens can GET; mutations (and `/mine`, `/consensus`) need an `operator` token.
 - Every mutation is recorded: `GET /darm/audit` (with an operator/read token).
 - `/darm/health` and `/darm/metrics` stay open for probes/scraping.
 - CLI: add `--token <token>` (or `DARM_TOKEN=…`).
@@ -185,10 +186,13 @@ state — no restart required.
 
 ```bash
 docker build -t darm-ann:latest .
+kubectl create namespace darm-ann
+kubectl -n darm-ann create secret generic darm-tokens \
+  --from-literal=DARM_TOKENS="$(openssl rand -hex 32):operator,$(openssl rand -hex 32):read" \
+  --from-literal=DARM_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 helm install darm deploy/helm/darm-ann \
-  --namespace darm-ann --create-namespace \
-  --set-string 'tokens.api=ops-secret:operator\,read-secret:read' \
-  --set tokens.cluster="cluster-secret"
+  --namespace darm-ann \
+  --set tokens.existingSecret=darm-tokens
 ```
 
 A StatefulSet gives each pod stable identity + a PVC for its LTM snapshot;

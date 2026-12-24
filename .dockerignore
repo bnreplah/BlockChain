@@ -4,3 +4,5 @@ npm-debug.log
 *.log
 data
 .env
+.env.*
+acs.key

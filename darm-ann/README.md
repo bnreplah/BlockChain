@@ -134,6 +134,14 @@ choice, precommit/lock, decision) to a **write-ahead log** (`consensus/wal.js`)
 *before* acting. After a crash, `recoverFromWAL()` restores the locked value and
 round so the node cannot equivocate (prevote a conflicting value) on restart.
 
+### What a consensus signature covers
+
+Every message, nil votes included, is signed over its type, height, round, sender and the
+SHA-256 of the value (wire format v2, `darm-bft/2`). Votes are tallied per value, so votes
+for different values, heights or rounds never combine. A locked node moves to another value
+only on a verified proof-of-lock. Validators on the older format are ignored, so upgrade a
+cluster's validators together.
+
 ### Dynamic validator-set membership
 
 Validators can join/leave at runtime; changes apply at the next consolidation
@@ -185,7 +193,7 @@ The server (`app.js`) integrates this for deployment:
 ```bash
 DARM_SNAPSHOT=./data/node.json \
 DARM_MIN_AGE_MS=60000 DARM_TAU_C=0.67 \
-node app.js 3001 http://localhost:3001
+DARM_ALLOW_ANONYMOUS=1 node app.js 3001 http://localhost:3001   # dev only: no auth, loopback
 ```
 
 - restores from `DARM_SNAPSHOT` on boot if present,
@@ -200,7 +208,7 @@ cluster, each serving its memory network + dashboard with a persistent snapshot
 volume and a `/darm/health` healthcheck:
 
 ```bash
-docker compose up --build
+sh deploy/test-deploy.sh
 open http://localhost:3001/darm/dashboard      # also :3002, :3003
 docker compose exec darm1 node darm-ann/cli.js state
 ```
@@ -311,7 +319,7 @@ vocab, validator count, membership version, mempool size, uptime). The
 DARM-ANN dashboard auto-provisioned):
 
 ```bash
-docker compose up --build
+sh deploy/test-deploy.sh
 open http://localhost:3000           # Grafana → "DARM-ANN Cluster" dashboard
 open http://localhost:9090           # Prometheus
 open http://localhost:9093           # Alertmanager
@@ -361,14 +369,15 @@ and `darm_tasks{status=...}` is exported to Prometheus.
 
 ### Security
 
-Optional, env-gated hardening (off by default for back-compat):
+Authentication is required; TLS is optional and env-gated:
 
 - **RBAC token auth** — scoped bearer tokens (`read` < `operator`). `read`
   tokens may call GET endpoints; mutations (POST/DELETE) require `operator`.
   Configure with `DARM_TOKENS="tokA:operator,tokB:read"` (or the legacy
-  `DARM_AUTH_TOKEN`, which is operator-scope). `/darm/health`, `/darm/metrics`,
-  and `/darm/alerts` stay open (probes/scrape/Alertmanager). 401 on unknown
-  token, 403 on insufficient scope. The CLI honours `--token`/`DARM_TOKEN`.
+  `DARM_AUTH_TOKEN`, which is operator-scope). Only probes, the metrics scrape and
+  static pages are open; Alertmanager sends `DARM_ALERT_TOKEN`. 401 on unknown
+  token, 403 on insufficient scope. Without any token the node refuses to start
+  (`DARM_ALLOW_ANONYMOUS=1` gives a loopback-only development node). The CLI honours `--token`/`DARM_TOKEN`.
 - **Server TLS** — set `DARM_TLS_CERT` + `DARM_TLS_KEY` to serve the API over
   HTTPS (CLI: `--tls`/`DARM_TLS`).
 - **Consensus mTLS** — `TcpTransport({ tls: { key, cert, ca } })` encrypts and
@@ -454,5 +463,5 @@ new DarmAnn({ config: { cdcp: { tauC: 0.80, tMinAgeMs: 0 } } });
 - The BFT here is a multi-round, leader-rotating, Byzantine-safe protocol with
   value-locking (quorum-intersection safety + liveness under faulty leaders).
   It is a working proof of concept rather than a hardened production consensus
-  client (no persistence of consensus WAL, no dynamic validator-set changes,
-  fixed timeouts) — those are the natural next hardening steps.
+  client: a node that misses a decision catches up by state-sync, not from a commit
+  certificate, and equivocation is tolerated but not reported or punished.
