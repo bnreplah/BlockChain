@@ -2028,6 +2028,54 @@ async function mtlsTest() {
   });
 }
 
+// ───────────────────────── request/input checks ─────────────────────────
+section('security (deny by default, peers, paths, identity seed)');
+{
+  const security = require('./security');
+  test('only exact static/probe paths are open, and only for GET', () => {
+    assert.ok(security.isOpen('GET', '/darm/health'));
+    for (const [m, p] of [['GET', '/darm/state'], ['GET', '/DARM/state'], ['GET', '/darm/health/'], ['POST', '/darm/health'], ['POST', '/darm/alerts'], ['GET', '/agents']]) {
+      assert.ok(!security.isOpen(m, p), `${m} ${p} must need a token`);
+    }
+  });
+  test('state-changing GETs need operator scope', () => {
+    for (const p of ['/mine', '/consensus', '/Mine/']) assert.strictEqual(security.authMethod('GET', p), 'POST', p);
+    assert.strictEqual(security.authMethod('GET', '/blockchain'), 'GET');
+  });
+  test('peer URLs: plain http(s) origins only, no metadata address, allowlist honoured', () => {
+    assert.strictEqual(security.peerOrigin('http://darm2:3002'), 'http://darm2:3002');
+    for (const bad of ['file:///etc/passwd', 'http://u:p@h:1', 'http://h:1/path', 'http://h:1/?q=1', 'http://169.254.169.254', 'http://2852039166', 'http://metadata.google.internal.', 'http://[::ffff:169.254.169.254]', 7, undefined]) {
+      assert.strictEqual(security.peerOrigin(bad), null, String(bad));
+    }
+    assert.strictEqual(security.peerOrigin('http://evil:80', 'darm2:3002'), null);
+    assert.strictEqual(security.peerOrigin('http://darm2:3002', 'darm2:3002'), 'http://darm2:3002');
+  });
+  test('file paths must be .json files directly inside the data directory', () => {
+    assert.strictEqual(security.jsonFileIn('/data', '/data/a.json'), '/data/a.json');
+    for (const bad of ['/etc/passwd', '/data/../etc/x.json', '/data/sub/a.json', '/data/acs.key', 5]) {
+      assert.strictEqual(security.jsonFileIn('/data', bad), null, String(bad));
+    }
+  });
+  test('the identity seed is random, private and stable across restarts', () => {
+    const fs = require('fs');
+    const dir = fs.mkdtempSync(require('path').join(require('os').tmpdir(), 'darm-seed-'));
+    const keyFile = require('path').join(dir, 'acs.key');
+    const first = security.acsSeed({ keyFile });
+    assert.ok(security.acsSeed({ keyFile }).equals(first), 'same seed after restart');
+    assert.strictEqual(fs.statSync(keyFile).mode & 0o777, 0o600);
+    assert.ok(!security.acsSeed().equals(security.acsSeed()), 'no key file means a random seed');
+    assert.throws(() => security.acsSeed({ hex: 'abc' }));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  test('a backup naming an unexpected file is rejected (no path traversal on restore)', () => {
+    const backup = require('./backup');
+    const content = Buffer.from('x');
+    const entries = { '../evil': { content: content.toString('base64'), sha256: crypto.createHash('sha256').update(content).digest('hex'), bytes: 1 } };
+    const manifest = { version: 1, createdAt: 1, files: ['../evil'], entries, digest: crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex') };
+    assert.strictEqual(backup.verifyArchive(manifest).ok, false);
+  });
+}
+
 timerTest()
   .then(tcpTest)
   .catch((e) => {

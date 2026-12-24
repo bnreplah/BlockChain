@@ -6,32 +6,34 @@ console.log("[--------------Configuring the server--------------]");
 require('dotenv').config();//require the .env file for use
 const express = require('express');//express for api server
 const app = express(); //initialize the express object
-const jwt = require('jsonwebtoken');//get the json web token models
-app.use(express.json());//use json to parse the requests
-
-// RBAC token auth for the DARM-ANN API. Off by default (back-compat). Tokens
-// carry a scope; routes require a minimum scope:
-//   read     → GET endpoints (state, query, tasks, validators, mempool, …)
-//   operator → mutating endpoints (teach, observe, tx, replay, validators add/del…)
+// RBAC token auth for every route. Deny by default: only the probes, the metrics scrape
+// and the static pages in security.js are reachable without a token.
+//   read     → GET endpoints (state, query, tasks, validators, mempool, chain, …)
+//   operator → anything that changes state (including GET /mine and /consensus)
 // Configure via either:
 //   DARM_AUTH_TOKEN=<tok>                  (single operator-scope token; legacy)
 //   DARM_TOKENS="tokA:operator,tokB:read"  (multiple scoped tokens)
-// Health + metrics stay open for probes/scraping. Alertmanager webhook is open
-// so Alertmanager (no bearer support by default) can deliver alerts.
+//   DARM_ALERT_TOKEN=<tok>                 (may only POST /darm/alerts, for Alertmanager)
+// With no token the node refuses to start, unless DARM_ALLOW_ANONYMOUS=1, which turns
+// authentication off and listens on loopback only.
+const security = require('./darm-ann/security');
 const rbac = require('./darm-ann/rbac');
 const RateLimiter = require('./darm-ann/rateLimiter');
 const AuditLog = require('./darm-ann/auditLog');
 const darmTokenScopes = rbac.buildTokenScopes({ authToken: process.env.DARM_AUTH_TOKEN || '', tokensSpec: process.env.DARM_TOKENS || '' });
 // Inter-node cluster token is accepted as operator scope (gossip/state-sync).
 if (process.env.DARM_CLUSTER_TOKEN) darmTokenScopes.set(process.env.DARM_CLUSTER_TOKEN, 'operator');
+const DARM_ALERT_TOKEN = process.env.DARM_ALERT_TOKEN || '';
 // These placeholders shipped as defaults in older manifests, so everyone knows them.
-if ([...darmTokenScopes.keys()].some((t) => t.startsWith('change-me'))) {
+if ([...darmTokenScopes.keys(), DARM_ALERT_TOKEN].some((t) => t.startsWith('change-me'))) {
     console.error("[DARM-ANN] refusing to start: a change-me placeholder token is configured. Set real tokens, e.g. from `openssl rand -hex 32`.");
     process.exit(1);
 }
-// Open paths: probes, scrape, alerts webhook, and the static UI pages (the
-// pages themselves load data via authenticated XHR, so serving the HTML is safe).
-const DARM_OPEN_PATHS = new Set(['/darm/health', '/darm/ready', '/darm/version', '/darm/metrics', '/darm/alerts', '/darm/monitor', '/darm/dashboard', '/darm/docs', '/darm/openapi.yaml']);
+const DARM_ANONYMOUS = darmTokenScopes.size === 0;
+if (DARM_ANONYMOUS && process.env.DARM_ALLOW_ANONYMOUS !== '1') {
+    console.error("[DARM-ANN] refusing to start without authentication. Set DARM_TOKENS or DARM_AUTH_TOKEN, or DARM_ALLOW_ANONYMOUS=1 for a loopback-only development node.");
+    process.exit(1);
+}
 // Per-token (or per-IP when anonymous) token-bucket rate limiter.
 const DARM_RL_CAP = Number(process.env.DARM_RATE_CAPACITY || 120);
 const DARM_RL_RPS = Number(process.env.DARM_RATE_PER_SEC || 60);
@@ -40,12 +42,12 @@ const darmRateLimiter = new RateLimiter({ capacity: DARM_RL_CAP, refillPerSec: D
 const darmAudit = new AuditLog({ file: process.env.DARM_AUDIT_FILE || null, max: 2000 });
 function tokenOf(req){ const h = req.headers['authorization'] || ''; return h.startsWith('Bearer ') ? h.slice(7) : (req.headers['x-darm-token'] || ''); }
 app.use((req, res, next)=>{
-    if (!req.path.startsWith('/darm/') && !req.path.startsWith('/agents/') && !req.path.startsWith('/fabric/')) return next(); // guard DARM + agent + fabric APIs
-    if (DARM_OPEN_PATHS.has(req.path)) return next();  // probes/scrape/alerts exempt
+    if (security.isOpen(req.method, req.path)) return next();  // probes/scrape/static pages
     const token = tokenOf(req);
-    // Auth (RBAC) — skipped entirely when no tokens configured.
-    if (darmTokenScopes.size > 0) {
-        const result = rbac.authorize(darmTokenScopes, req.method, token);
+    const isAlertSender = DARM_ALERT_TOKEN !== '' && token === DARM_ALERT_TOKEN && req.method === 'POST' && req.path.toLowerCase() === '/darm/alerts';
+    // Auth (RBAC) — skipped only for an explicitly anonymous, loopback-only node.
+    if (!DARM_ANONYMOUS && !isAlertSender) {
+        const result = rbac.authorize(darmTokenScopes, security.authMethod(req.method, req.path), token);
         if (!result.ok) {
             if (req.method !== 'GET') darmAudit.record({ actor: token ? 'token:'+token.slice(0,4)+'…' : (req.ip||'anon'), action: 'auth-denied', method: req.method, path: req.path, status: result.status });
             return res.status(result.status).json({ error: result.error, need: result.need, have: result.have, hint: 'Authorization: Bearer <token>' });
@@ -68,11 +70,12 @@ app.use((req, res, next)=>{
     }
     next();
 });
+// Bodies are parsed only after the caller is authorised.
+app.use(express.json());
 
 const authRoute = require('./routes/auth');//require the middle ware for user use /api/user
 const { SHA256 } = require('crypto-js');//used for hashing and crypto algorithms
 const uuid = require('crypto-random-string');//creates a unique id of mathematically random bits ( not really uuid package but similar )
-process.env.REFRESH_TOKEN = uuid(64).toString();//sets the refresh token at the start of the application
 const port = process.argv[2];//gets the port from the second argument of the start command
 const currentNodeUrl = process.argv[3];//gets the currentNodeUrl as the third argument of the start command
 const rp = require('./darm-ann/network/httpJson');//JSON requests to other nodes (replaces the deprecated request-promise)
@@ -83,10 +86,6 @@ console.log("[--------------[DEBUGGING]--------------]")
 //[DEBUG]:
 console.log("PROCESS ARGUMENTS => ");
 console.log(...process.argv);//debugging prints out to the screen the arguments
-
-//establish User and User authentication
-const User = require('./account_classes/Users');
-let refreshTokens = [];
 
 //establish BlockChain
 const Blockchain = require('./structures/Blockchain');
@@ -151,11 +150,15 @@ if (darmAgentReaper.unref) darmAgentReaper.unref();
 // ── DARM-ANN v7.2 Distributed AI Lens: this node IS an Autonomous Cognitive
 // System (ACS). The Fabric layer advertises capabilities, routes jobs between
 // subnets via DIRP-1 (trust-pruned Dijkstra), and runs the CCIL/SAL/privacy
-// planes. ACS identity is deterministic from the node's cluster identity so a
-// restart keeps the same ACSN.
+// planes.
 const Fabric = require('./darm-ann/fabric');
 const ValidatorKey = require('./darm-ann/consensus/validatorKey');
-const fabricSeed = require('crypto').createHash('sha256').update('darm-acs|' + (process.env.NODE_URL || currentNodeUrl || n0deAddress)).digest();
+// The fabric identity signs this node's adverts, so its seed must be secret. It is kept
+// next to the snapshot, so a restart keeps the same ACSN.
+const fabricSeed = security.acsSeed({
+    hex: process.env.DARM_ACS_SEED || '',
+    keyFile: process.env.DARM_ACS_KEY_FILE || (DARM_SNAPSHOT ? require('path').join(require('path').dirname(DARM_SNAPSHOT), 'acs.key') : null),
+});
 const fabric = new Fabric({ key: ValidatorKey.fromSeed(fabricSeed), name: process.env.ACS_NAME || ('acs-' + n0deAddress.slice(0, 8)),
     ccil: { stake: Number(process.env.ACS_STAKE || 500), uptime: 1, bvas: 0.9 },
     // The node's LONG-TERM MEMORY BLOCKCHAIN is this ACS's shard of the fabric's
@@ -219,9 +222,27 @@ const darmMempool = new Mempool({ nodeId: n0deAddress, fanout: 4, ttl: 4, onTx: 
 // Inter-node traffic carries the cluster token so peers can authenticate it when
 // auth is enabled (DARM_CLUSTER_TOKEN; falls back to the legacy auth token).
 const DARM_CLUSTER_TOKEN = process.env.DARM_CLUSTER_TOKEN || process.env.DARM_AUTH_TOKEN || '';
+const peerHeaders = () => (DARM_CLUSTER_TOKEN ? { Authorization: 'Bearer ' + DARM_CLUSTER_TOKEN } : {});
+// Peers get the cluster token, so what may be registered as one is restricted.
+const DARM_PEER_ALLOWLIST = process.env.DARM_PEER_ALLOWLIST || '';
+function addPeer(value) {
+    const origin = security.peerOrigin(value, DARM_PEER_ALLOWLIST);
+    if (!origin) return null;
+    const self = security.peerOrigin(Bcoin.currentNodeUrl || '', '');
+    if (origin !== self && !Bcoin.networkNode.includes(origin)) Bcoin.networkNode.push(origin);
+    return origin;
+}
+// Call every peer; a peer that is down or refuses must not take this node with it.
+async function callPeers(peers, path, options) {
+    const results = await Promise.allSettled(peers.map((peer) => rp({ uri: peer + path, headers: peerHeaders(), ...options })));
+    return {
+        values: results.filter((r) => r.status === 'fulfilled').map((r) => r.value),
+        failed: peers.filter((_p, i) => results[i].status === 'rejected'),
+    };
+}
 function gossipTxToPeers(tx, ttl) {
     if (ttl <= 0) return;
-    const headers = DARM_CLUSTER_TOKEN ? { Authorization: 'Bearer ' + DARM_CLUSTER_TOKEN } : {};
+    const headers = peerHeaders();
     (Bcoin.networkNode || []).forEach((peerUrl) => {
         rp({ uri: peerUrl + '/darm/tx', method: 'POST', headers, body: { tx, ttl: ttl - 1 }, json: true }).catch(() => {});
     });
@@ -231,85 +252,6 @@ function gossipTxToPeers(tx, ttl) {
 // ROUTES:
 // ****************************************************************************
 
-
-
-//needed for establishing the secure channel
-//JWT 
-
-
-//JWT entry point
-// grants access to the given page showing the post authenticated for that user
-// [Not tested yet]
-app.get('/access', authenticateToken, (req, res)=>{
-    res.json(posts.filter(post=> post.username === req.user.username))
-});
-
-
-//the authentication end point
-// grants a newAuthentication tokena and new refresh token, needs some sort of authentication
-// [Not Tested yet]
-app.post('/login' ,function (req, res){
-    //authenticate user
-    const pssKey = req.body.signedPss;
-    //some sort of authentication checking that the pss is signed by the users private key.
-    //
-    const loggedInUser = User(req.body.id, req.body.name, req.body.username, req.body.email)
-    const accessToken = generateAuthenticationToken(loggedInUser);
-    const refreshToken = generateRefreshToken(loggedInUser);
-    refreshTokens.push(refreshToken);
-    res.json({accessToken : accessToken,
-              refreshToken: refreshToken});
-});
-
-
-//the token refresh endpoint
-// grants the user a new authentication token if their refresh token is valid and not expired
-//  [Not Tested Yet]
-app.post('/token', (req, res)=>{
-    const refreshToken = req.body.token;
-    if(refreshToken == null)return res.sendStatus(401);
-    if(refreshTokens.includes(refreshToken)) return res.sendStatus(403);
-    jwt.verify(refreshToken, process.env.REFRESH_TOKEN, (err, user) =>{
-        if(err) return res.sendStatus(403);
-        const accessToken = generateAuthenticationToken(user);
-        res.json({accessToken: accessToken, refreshToken: refreshToken});
-    });
-});
-
-//ends the session and revokes the refresh token
-// need to add revoking the authentication token too
-// [Not Tested Yet]
-app.post('/logout', (req, res)=>{
-    refreshTokens = refreshTokens.filter(token => token !== req.body.token);
-    res.sendStatus(204);
-});
-
-//  ************************************************************************
-//  End JWT End points
-//  ************************************************************************
-
-//  ************************************************************************
-//  User Endpoint Route
-//  ************************************************************************
-
-
-
-//register end point  
-app.post("/register",function (req, res){
-    const user = new User({
-        name: req.body.name,
-        email: req.body.email,
-        password: req.body.password,
-        uuid: "u=" + uuid(32).toString(),
-        node: n0deAddress,
-        timestamp: Date.now(),
-        wallet : [],
-    });
-    //check if user already exists
-    //if already exists prompt to login
-    //else register user and create new transaction between the node and the user.
-    
-});
 
 
 //Route middlewares
@@ -538,8 +480,11 @@ app.post("/darm/selfcorrect", async (req, res)=>{
 
 // snapshot: persist durable state to disk (DARM_SNAPSHOT or body.path)
 app.post("/darm/snapshot", async (req, res)=>{
-    const path = (req.body && req.body.path) || DARM_SNAPSHOT;
-    if(!path) return res.status(400).json({error: "no snapshot path; set DARM_SNAPSHOT or body.path"});
+    if (!DARM_SNAPSHOT) return res.status(400).json({ error: "DARM_SNAPSHOT not configured" });
+    const path = req.body && req.body.path
+        ? security.jsonFileIn(require('path').dirname(DARM_SNAPSHOT), req.body.path)
+        : DARM_SNAPSHOT;
+    if (!path) return res.status(400).json({ error: "body.path must be a .json file in the data directory" });
     const task = await darmTasks.run('snapshot', { label: 'persist snapshot' }, async (ctl)=>{
         darm.save(path); ctl.step('saved to ' + path, 1); return { path };
     });
@@ -605,8 +550,12 @@ app.post("/darm/restore", async (req, res)=>{
     const dataDir = require('path').dirname(DARM_SNAPSHOT);
     let manifest = req.body && req.body.archive;
     try {
-        if (!manifest && req.body && req.body.path) manifest = JSON.parse(require('fs').readFileSync(req.body.path, 'utf8'));
-    } catch (e) { return res.status(400).json({ error: "cannot read archive: " + e.message }); }
+        if (!manifest && req.body && req.body.path) {
+            const file = security.jsonFileIn(dataDir, req.body.path);
+            if (!file) return res.status(400).json({ error: "body.path must be a .json file in the data directory" });
+            manifest = JSON.parse(require('fs').readFileSync(file, 'utf8'));
+        }
+    } catch (e) { return res.status(400).json({ error: "cannot read archive" }); }
     if (!manifest) return res.status(400).json({ error: "provide body.archive or body.path" });
     const check = darmBackup.verifyArchive(manifest);
     if (!check.ok) return res.status(400).json({ error: "archive invalid", reason: check.reason });
@@ -766,78 +715,41 @@ app.post("/transaction",(req, res)=>{
 
 //broadcast transaction end point
 // broadcasts the transaction to the rest of the nodes
-app.post("/transaction/broadcast", function(req, res){
-    const newTransaction = Bcoin.createNewTransaction(req.body,type, req.body,data, req.body.sender, req.body.recipient);
+app.post("/transaction/broadcast", async function(req, res){
+    const body = req.body || {};
+    const newTransaction = Bcoin.createNewTransaction(body.type, body.data, body.sender, body.recipient);
     Bcoin.addTransactionToPendingTransactions(newTransaction);
-    const requestPromises = [];
-    Bcoin.networkNode.forEach(networkNodeUrl =>{
-        const requestOptions ={
-            uri: networkNodeUrl + '/transaction',
-            method: 'POST',
-            body: newTransaction,
-            json: true
-        };
-        requestPromises.push(rp(requestOptions));
-    });
-    Promise.all(requestPromises).then(data=>{
-        res.json({note: "Transaction created and broadcast succesfully"});
-    })
+    const { failed } = await callPeers(Bcoin.networkNode, '/transaction', { method: 'POST', body: newTransaction });
+    res.json({ note: "Transaction created and broadcast", transactionId: newTransaction.transactionId, failedPeers: failed });
 });
 
 
 //mine end point
-// the mining end point that mines and sends the new transaction to the rest of the nodes
-app.get("/mine", (req, res)=>{
-      
-      //authenticate
-      const nodeAddress = n0deAddress;//sends mined coins to this node
-      
-      const lastBlock = Bcoin.getLastBlock();
-      const previousBlockHash = lastBlock['hash'];
-      const currentBlockData = {
-          transactions: Bcoin.pendingTransactions,
-          index: lastBlock['index'] + 1,
-
-      };
-      const reciet = Bcoin.PoW(previousBlockHash, currentBlockData);
-      const nonce = reciet[0];
-      const hash = Bcoin.hashBlock(previousBlockHash, currentBlockData, nonce);
-      const newBlock = Bcoin.createNewBlock(nonce, previousBlockHash, hash);
-      const requestPromises = [];
-      Bcoin.networkNode.forEach(networkNodeUrl=>{
-          const requestOptions = {
-              uri: networkNodeUrl + '/receive-new-block',
-              method: 'POST',
-              body:{newBlock: newBlock},
-              json: true
-          };
-          requestPromises.push(rp(requestOptions));
-      });
-      Promise.all(requestPromises).then(data=>{
-          const requestOptions = {
-              uri: Bcoin.currentNodeUrl + '/transaction/broadcast',
-              method: 'POST',
-              body: {
-                  type: "g0ld",
-                  data: 12.5,
-                  sender: chainID,
-                  recipient: nodeAddress,
-              },
-              json: true,
-
-          };
-          return rp(requestOptions);
-      });
-      
-      res.json({
-          "reciept":reciet, 
-          "info":"A new block has been mined",
-          "Block":newBlock,
-      });
-      Bcoin.createNewTransaction("g0ld", 12.5, chainID, nodeAddress );
-      
+// the mining end point that mines and sends the new block to the rest of the nodes
+app.get("/mine", async (req, res)=>{
+    const lastBlock = Bcoin.getLastBlock();
+    const previousBlockHash = lastBlock['hash'];
+    const currentBlockData = {
+        transactions: Bcoin.pendingTransactions,
+        index: lastBlock['index'] + 1,
+    };
+    const reciet = Bcoin.PoW(previousBlockHash, currentBlockData);
+    const nonce = reciet[0];
+    const hash = Bcoin.hashBlock(previousBlockHash, currentBlockData, nonce);
+    const newBlock = Bcoin.createNewBlock(nonce, previousBlockHash, hash);
+    const { failed } = await callPeers(Bcoin.networkNode, '/recieve-new-block', { method: 'POST', body: { newBlock } });
+    // The mining reward goes into the next block.
+    const reward = Bcoin.createNewTransaction("g0ld", 12.5, chainID, n0deAddress);
+    Bcoin.addTransactionToPendingTransactions(reward);
+    await callPeers(Bcoin.networkNode, '/transaction', { method: 'POST', body: reward });
+    res.json({
+        "reciept": reciet,
+        "info": "A new block has been mined",
+        "Block": newBlock,
+        "failedPeers": failed,   // down, or their chain is not in step with this one
+    });
 });
-  
+
 
 // //end point to get a downloaded version of the code to run and connect to the blockchain
 // app.get("/downloadCoin", function(req, res){
@@ -849,7 +761,8 @@ app.get("/mine", (req, res)=>{
 //recieve new block end point
 //checks newly recieved block
 app.post("/recieve-new-block",  function(req, res){
-    const newBlock = req.body.newBlock;
+    const newBlock = req.body && req.body.newBlock;
+    if (!newBlock || typeof newBlock !== 'object') return res.status(400).json({ note: "newBlock required" });
     const lastBlock = Bcoin.getLastBlock();
     const correctHash = (lastBlock.hash === newBlock.previousBlockHash);
     const correctIndex = (lastBlock['index'] + 1 === newBlock.index);
@@ -861,7 +774,7 @@ app.post("/recieve-new-block",  function(req, res){
         });
     }//end if
     else{
-        res.json({
+        res.status(409).json({
             note: "New block rejected",
             newBlock: newBlock,
             code:"AD00001",
@@ -872,83 +785,42 @@ app.post("/recieve-new-block",  function(req, res){
 
 
 //register-and-broadcast-node end point
-app.post("/register-and-broadcast-node", function(req, res){
-    const newNodeUrl = req.body.newNodeUrl;//will be sending the new node that we want to add to our network.
-    if(Bcoin.networkNode.indexOf(newNodeUrl) == -1){
-        Bcoin.networkNode.push(newNodeUrl);
-    }//end if
-    const regNodesPromises = [];
-    Bcoin.networkNode.forEach(networkNodeUrl => {
-        //... register-node
-        const requestOptions = {
-            uri: networkNodeUrl + '/register-node',
-            method: 'POST',
-            body: {newNodeUrl: newNodeUrl},
-            json: true,
-
-        };
-        regNodesPromises.push(rp(requestOptions));
-
-    });
-    Promise.all(regNodesPromises).then(data=>{
-        const bulkRegisterOptions = {
-            uri: newNodeUrl + '/register-nodes-bulk',
-            method: 'POST',
-            body: {allNetworkNodes: [...Bcoin.networkNode,Bcoin.currentNodeUrl]},
-            json: true
-        };
-        return rp(bulkRegisterOptions).then(data =>{
-            res.json({note: "New Node registered with network succesfully"});
-        });
-    });
+app.post("/register-and-broadcast-node", async function(req, res){
+    const newNodeUrl = addPeer(req.body && req.body.newNodeUrl);//the new node that we want to add to our network
+    if (!newNodeUrl) return res.status(400).json({ error: "newNodeUrl must be an allowed http(s) origin" });
+    const peers = Bcoin.networkNode.filter((peer) => peer !== newNodeUrl);
+    const { failed } = await callPeers(peers, '/register-node', { method: 'POST', body: { newNodeUrl } });
+    const self = security.peerOrigin(Bcoin.currentNodeUrl || '', '');
+    const bulk = await callPeers([newNodeUrl], '/register-nodes-bulk', { method: 'POST', body: { allNetworkNodes: [...Bcoin.networkNode, ...(self ? [self] : [])] } });
+    res.json({ note: "New node registered with network", failedPeers: [...failed, ...bulk.failed] });
 });
 
 
 /*** The difference between register-and-broadcast-node and register-node endpoint
 * when we want to register a new node we go to register-and-broadcast
 * then those nodes will register it on their node, and then submit the node to register-node
-* 
 */
 
 
 //register-node endpoint
 app.post("/register-node", function(req, res){
-    const newNodeUrl = req.body.newNodeUrl;
-    const nodeNotAlreadyPresent = (Bcoin.networkNode.indexOf(newNodeUrl) == -1);
-    const notCurrentNode = (Bcoin.currentNodeUrl !== newNodeUrl);
-    if(nodeNotAlreadyPresent && notCurrentNode){
-        Bcoin.networkNode.push(newNodeUrl);
-    }//end if
-    
+    if (!addPeer(req.body && req.body.newNodeUrl)) return res.status(400).json({ error: "newNodeUrl must be an allowed http(s) origin" });
     res.json({note: "New node registered succesfully."});
 })
 
 
 app.post("/register-nodes-bulk", function(req,res){
-    const allNetNodes = req.body.allNetworkNodes;
-    allNetNodes.forEach(networkNodeUrl =>{
-        const nodeNotAlreadyPresent = (Bcoin.networkNode.indexOf(networkNodeUrl) == -1);
-        const notCurrentNode = (Bcoin.currentNodeUrl !== networkNodeUrl);
-        if(nodeNotAlreadyPresent && notCurrentNode){
-            Bcoin.networkNode.push(networkNodeUrl);
-        }//end if
-    });
-    res.json({note:"Bulk registration succesful"});
+    const allNetNodes = req.body && req.body.allNetworkNodes;
+    if (!Array.isArray(allNetNodes) || allNetNodes.length > 1000) return res.status(400).json({ error: "allNetworkNodes must be a list" });
+    const rejected = allNetNodes.filter((url) => !addPeer(url)).length;
+    res.json({ note: "Bulk registration succesful", rejected });
 });
 
 
-app.get("/consensus", function(req, res){
+app.get("/consensus", function(req, res, next){
     
-    const requestPromises = [];
-    Bcoin.networkNode.forEach(networkNodeUrl =>{
-        const requestOptions ={
-            uri: networkNodeUrl + '/blockchain',
-            method: 'GET',
-            json: true,
-        };
-        requestPromises.push(rp(requestOptions));
-    });
-    Promise.all(requestPromises).then(blockchains =>{
+    callPeers(Bcoin.networkNode, '/blockchain', { method: 'GET' }).then(({ values }) =>{
+        const blockchains = values.filter((b) => b && Array.isArray(b.chain));
         const currentChainLength = Bcoin.chain.length;
         let maxChainLength = currentChainLength;
         let newLongestChain = null;
@@ -974,7 +846,7 @@ app.get("/consensus", function(req, res){
             });
         }
 
-    });
+    }).catch(next);
 });
 
 
@@ -1032,51 +904,27 @@ app.get("/bex",function(req, res){
   
 
 
-//  ********************************************************************************************
-//  JWT Token functions
-//  ********************************************************************************************
-
-
-function generateRefreshToken(loggedInUser){
-    return jwt.sign(loggedInUser, process.env.REFRESH_TOKEN, {expiresIn: '3hr'})
-}
-
-
-function generateAuthenticationToken(loggedInUser){
-    return jwt.sign(loggedInUser, process.env.ACCESS_TOKEN_SECRET, {expiresIn: '2hr'});
-}
-
-
-function authenticateToken(req, res, next){
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
-    if(token == null){
-        return res.sendStatus(403);
-    }//end if
-    jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, (err, user)=>{
-        if(err) {
-            return sendStatus(403);
-        }//end if
-        req.user = user;
-        next();
-    });
-}
-
-
+// Last resort: never send stack traces or internal paths to a caller.
+app.use((err, req, res, _next)=>{
+    console.error("[DARM-ANN] request failed", req.method, req.path, err.message);
+    const status = err.status && err.status < 500 ? err.status : 500;
+    res.status(status).json({ error: status < 500 ? "bad request" : "internal error" });
+});
 
 //  Port determined by argsv[0]
 //  Change this to something more friendly and secure, like a prompt or ""
 //
 
 //listen on port — HTTPS when DARM_TLS_CERT/DARM_TLS_KEY are provided, else HTTP.
+const DARM_BIND = DARM_ANONYMOUS ? '127.0.0.1' : (process.env.DARM_BIND || undefined);
 if (process.env.DARM_TLS_CERT && process.env.DARM_TLS_KEY) {
     const https = require('https');
     const tlsOpts = { cert: fs.readFileSync(process.env.DARM_TLS_CERT), key: fs.readFileSync(process.env.DARM_TLS_KEY) };
-    https.createServer(tlsOpts, app).listen(port, ()=>{
+    https.createServer(tlsOpts, app).listen(port, DARM_BIND, ()=>{
         console.log("Server is now listening on port (TLS)", port);
     });
 } else {
-    app.listen(port, ()=>{
+    app.listen(port, DARM_BIND, ()=>{
         console.log("Server is now listening on port" ,port);
     });
 }

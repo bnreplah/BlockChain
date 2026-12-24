@@ -3,6 +3,29 @@
 All notable changes to the DARM-ANN implementation in this repository.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased] — Deployment hardening
+
+- **Security: authentication bypass fixed.** The guard matched paths case-sensitively while
+  Express routes are case-insensitive, so `/DARM/...` skipped it. Every route now needs a token
+  except an exact list of probes, the metrics scrape and static pages.
+- **Security:** the chain and peer routes (`/register-node*`, `/transaction*`, `/mine`,
+  `/recieve-new-block`, `/consensus`, `/blockchain`, explorer lookups) had no authentication.
+  Peer URLs must be plain http(s) origins (`DARM_PEER_ALLOWLIST` narrows them), and one
+  unreachable peer no longer crashes the node.
+- **Security:** the fabric identity was derived from the node's public URL, so anyone could forge
+  its adverts. It is now a random seed in `acs.key` next to the snapshot. **The ACSN changes once
+  on upgrade.** Snapshot and restore paths are confined to the data directory; dashboard and
+  monitor escape API values.
+- **BREAKING:** a node without tokens refuses to start (`DARM_ALLOW_ANONYMOUS=1` for a
+  loopback-only development node). `/login`, `/token`, `/logout`, `/register` and `/access` are
+  removed: none of them worked. `jsonwebtoken` is no longer a dependency.
+- **BREAKING:** `POST /darm/alerts` needs a token (`DARM_ALERT_TOKEN` in the compose setup).
+- `.env` is no longer tracked. Its old values remain in git history: **rotate them**.
+- Block propagation works (the miner posted to a misspelled path) and reports `failedPeers`.
+  Limit: a node's long-term memory extends its own chain, after which peers refuse its blocks.
+- New: `sh deploy/test-deploy.sh` starts and smoke-tests a 3-node cluster; compose ports are
+  published on loopback only.
+
 ## [Unreleased] — BFT message binding, no default tokens, dependency cleanup
 
 - **BREAKING (consensus wire format v2).** Every BFT message, nil votes included, is now

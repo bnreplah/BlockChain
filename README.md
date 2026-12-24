@@ -9,7 +9,7 @@ Memory Network*) memory hierarchy.
 - **`structures/`** — the original PoW blockchain (`Blockchain.js`) and an
   alternative linked-list chain (`Chain.js`).
 - **`app.js`** — the Express API node: mining, transactions, node registration,
-  consensus, block explorer, JWT auth, **and the DARM-ANN endpoints**.
+  consensus, block explorer, token authentication, **and the DARM-ANN endpoints**.
 - **`darm-ann/`** — the DARM-ANN v6.0 framework: a self-contained, dependency-free
   five-tier memory hierarchy (WM → EB → STM → LTM → RRC) with consensus-driven
   consolidation (CDCP), a replay engine (RCE), poly-chain morphism, and
@@ -38,7 +38,7 @@ npm run darm:cluster  # multi-process TCP BFT consensus
 npm run darm:rsm      # live node-join + shared-LTM replication via consensus
 npm run darm:serve    # HTTP node + operator dashboard at /darm/dashboard
 export GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)   # required; or set it in .env (see .env.example)
-docker compose up --build   # 3-node cluster + Prometheus + Grafana dashboards
+sh deploy/test-deploy.sh    # tokens + 3-node cluster + Prometheus + Grafana, smoke-tested
 #   nodes: http://localhost:3001..3003/darm/dashboard
 #   Grafana: http://localhost:3000   ·   Prometheus: http://localhost:9090
 ```
@@ -57,7 +57,7 @@ smoke runs, a Docker image build + `/darm/health` smoke, and a `docker compose`
 
 ```bash
 npm install
-node app.js 3001 http://localhost:3001
+DARM_ALLOW_ANONYMOUS=1 node app.js 3001 http://localhost:3001   # dev only: no auth, loopback
 ```
 
 DARM-ANN endpoints: `POST /darm/observe`, `GET /darm/query?q=...`,

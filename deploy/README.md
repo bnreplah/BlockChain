@@ -6,7 +6,7 @@ Three ways to run a DARM-ANN cluster, smallest to largest.
 
 ```bash
 export GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)   # required; there is no default (or put it in .env)
-docker compose up --build
+sh deploy/test-deploy.sh   # generates tokens into .env, starts, smoke-tests
 # nodes:      http://localhost:3001..3003/darm/dashboard
 # monitor:    http://localhost:3001/darm/monitor
 # Grafana:    http://localhost:3000   Prometheus: :9090   Alertmanager: :9093

@@ -1,0 +1,7 @@
+# Local settings and secrets. Never commit these.
+.env
+.env.*
+!.env.example
+data/
+*.log
+acs.key

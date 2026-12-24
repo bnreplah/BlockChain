@@ -1,23 +1,32 @@
 # Multi-container DARM-ANN cluster — three nodes, each serving its own memory
 # network + operator dashboard, with persistent snapshots.
 #
-#   docker compose up --build
+#   sh deploy/test-deploy.sh        # creates the tokens in .env, starts and smoke-tests
 #   open  http://localhost:3001/darm/dashboard   (also :3002, :3003)
-#   driver:  docker compose exec darm1 node darm-ann/cli.js state
+#
+# Every port is published on loopback only, and the data routes need a token.
 #
 # Each node is an independent DARM-ANN replica (own LTM blockchain). They can be
 # joined into one logical network via cross-chain pollination (Swarm) or the
 # repo's /register-and-broadcast-node endpoints; membership within a node's
 # consensus cluster changes live via the validator endpoints / RSM.
 
+# Required, never committed: deploy/test-deploy.sh writes them to .env.
+x-auth: &auth
+  DARM_TOKENS: "${DARM_TOKENS:?set DARM_TOKENS, or run sh deploy/test-deploy.sh}"
+  DARM_CLUSTER_TOKEN: "${DARM_CLUSTER_TOKEN:?set DARM_CLUSTER_TOKEN, see .env.example}"
+  DARM_ALERT_TOKEN: "${DARM_ALERT_TOKEN:?set DARM_ALERT_TOKEN, see .env.example}"
+  DARM_PEER_ALLOWLIST: "darm1:3001,darm2:3002,darm3:3003"
+
 services:
   darm1:
     build: .
     image: darm-ann:latest
-    ports: ["3001:3001"]
+    ports: ["127.0.0.1:3001:3001"]
     environment:
       PORT: "3001"
       NODE_URL: "http://darm1:3001"
+      <<: *auth
       DARM_SNAPSHOT: "/data/node.json"
       DARM_MIN_AGE_MS: "0"
     volumes: ["darm1-data:/data"]
@@ -26,10 +35,11 @@ services:
   darm2:
     build: .
     image: darm-ann:latest
-    ports: ["3002:3002"]
+    ports: ["127.0.0.1:3002:3002"]
     environment:
       PORT: "3002"
       NODE_URL: "http://darm2:3002"
+      <<: *auth
       DARM_SNAPSHOT: "/data/node.json"
       DARM_MIN_AGE_MS: "0"
     volumes: ["darm2-data:/data"]
@@ -38,10 +48,11 @@ services:
   darm3:
     build: .
     image: darm-ann:latest
-    ports: ["3003:3003"]
+    ports: ["127.0.0.1:3003:3003"]
     environment:
       PORT: "3003"
       NODE_URL: "http://darm3:3003"
+      <<: *auth
       DARM_SNAPSHOT: "/data/node.json"
       DARM_MIN_AGE_MS: "0"
     volumes: ["darm3-data:/data"]
@@ -50,7 +61,7 @@ services:
   # Prometheus scrapes /darm/metrics from every node and evaluates alert rules.
   prometheus:
     image: prom/prometheus:latest
-    ports: ["9090:9090"]
+    ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -60,9 +71,10 @@ services:
   # Alertmanager routes firing alerts (webhook receiver by default).
   alertmanager:
     image: prom/alertmanager:latest
-    ports: ["9093:9093"]
+    ports: ["127.0.0.1:9093:9093"]
     volumes:
       - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets: [alert_token]
     networks: ["darmnet"]
     depends_on: ["prometheus"]
 
@@ -83,6 +95,10 @@ services:
       - grafana-data:/var/lib/grafana
     networks: ["darmnet"]
     depends_on: ["prometheus"]
+
+secrets:
+  alert_token:
+    environment: DARM_ALERT_TOKEN
 
 networks:
   darmnet:
