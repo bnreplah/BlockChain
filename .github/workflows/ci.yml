@@ -54,7 +54,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
           helm lint deploy/helm/darm-ann --set tokens.existingSecret=t
           helm template darm deploy/helm/darm-ann -f deploy/helm/darm-ann/values-staging.yaml > /tmp/staging.yaml
-          test "$(grep -c 'name: darm-tokens, key:' /tmp/staging.yaml)" = 2   # the named Secret is really used
+          test "$(grep -c 'name: darm-tokens, key:' /tmp/staging.yaml)" = 3   # the named Secret is really used (API, cluster, alert tokens)
           ! grep -q '^kind: Secret' /tmp/staging.yaml
           helm template darm deploy/helm/darm-ann --set tokens.api=a:operator --set tokens.cluster=c | grep -q '^kind: Secret'
           # No usable default and no public placeholder: both must fail to render.
