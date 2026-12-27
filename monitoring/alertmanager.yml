@@ -13,3 +13,7 @@ receivers:
     webhook_configs:
       - url: "http://darm1:3001/darm/alerts"
         send_resolved: true
+        # A token that may only POST /darm/alerts (compose provides the file).
+        http_config:
+          authorization:
+            credentials_file: /run/secrets/alert_token

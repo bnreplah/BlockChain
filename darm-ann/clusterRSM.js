@@ -98,11 +98,12 @@ async function runChild(i, n, total, basePort, master, isJoiner) {
     if (m.cmd === 'apply') { applyValue(m.value); process.send({ applied: true, height, head: headHash(), ltm: ltm.size }); return; }
     if (m.cmd === 'height') {
       if (!active.has(me)) { process.send({ skipped: true, height: m.height }); return; }
+      if (bft) bft.stop();
       bft = new BFTNode({
         nodeId: me, key: keys[i], validators: active, transport, tauC: 0.67,
         useTimers: true, timeoutMs: 200, height, autoConnect: false,
         evaluate: () => ({ vote: 'YES', score: 0.9 }),
-        onDecide: () => { applyValue(m.value); process.send({ committed: true, height: m.height, head: headHash(), ltm: ltm.size }); },
+        onDecide: ({ value }) => { applyValue(value); process.send({ committed: true, height: m.height, head: headHash(), ltm: ltm.size }); },
       });
       bft.start(m.value);
     }

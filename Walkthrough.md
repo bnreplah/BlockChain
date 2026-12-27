@@ -13,8 +13,7 @@
 configuring the enviornment we are going to be using, we need to have nodejs install for our initial application documented here
 
 ### dependencies ###
-* `npm install nodemon`
-* `npm install express`
+* `npm install`
 
 
 

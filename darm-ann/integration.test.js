@@ -291,6 +291,87 @@ async function main() {
       const m2 = await req(PORT, 'GET', '/darm/metrics');
       assert.ok(/darm_fabric_memory_valid 1/.test(m2.raw) && /darm_fabric_memory_height \d+/.test(m2.raw));
     });
+
+    await test('every data route needs a token, whatever the letter case', async () => {
+      for (const p of ['/darm/state', '/DARM/state', '/Darm/Validators', '/agents', '/fabric/state', '/blockchain', '/BlockChain', '/darm/alerts', '/transaction/x', '/address/x']) {
+        assert.strictEqual((await req(PORT, 'GET', p)).status, 401, `GET ${p}`);
+      }
+      for (const p of ['/DARM/teach', '/register-node', '/Register-Nodes-Bulk', '/transaction', '/recieve-new-block', '/darm/alerts']) {
+        assert.strictEqual((await req(PORT, 'POST', p, { body: {} })).status, 401, `POST ${p}`);
+      }
+      for (const p of ['/mine', '/consensus']) assert.strictEqual((await req(PORT, 'GET', p, { token: TOKEN_RO })).status, 403, `read token on ${p}`);
+    });
+
+    await test('the broken account routes are gone', async () => {
+      for (const [m, p] of [['POST', '/login'], ['POST', '/token'], ['POST', '/logout'], ['POST', '/register'], ['GET', '/access']]) {
+        assert.strictEqual((await req(PORT, m, p, { token: TOKEN_OP })).status, 404, `${m} ${p}`);
+      }
+    });
+
+    await test('bad peers are refused, and a dead peer does not crash the node', async () => {
+      const bad = await req(PORT, 'POST', '/register-node', { token: TOKEN_OP, body: { newNodeUrl: 'http://169.254.169.254' } });
+      assert.strictEqual(bad.status, 400);
+      await req(PORT, 'POST', '/register-node', { token: TOKEN_OP, body: { newNodeUrl: 'http://127.0.0.1:1' } });
+      assert.strictEqual((await req(PORT, 'GET', '/consensus', { token: TOKEN_OP })).status, 200);
+      const mined = await req(PORT, 'GET', '/mine', { token: TOKEN_OP });
+      assert.strictEqual(mined.status, 200);
+      assert.deepStrictEqual(mined.body.failedPeers, ['http://127.0.0.1:1']);
+      assert.strictEqual((await req(PORT, 'GET', '/darm/health')).status, 200);
+      const malformed = await req(PORT, 'POST', '/recieve-new-block', { token: TOKEN_OP, body: {} });
+      assert.strictEqual(malformed.status, 400);
+    });
+
+    await test('two nodes: a mined block reaches the peer; snapshot paths stay in the data dir', async () => {
+      const ports = [PORT + 3, PORT + 4];
+      const dirs = ports.map(() => fs.mkdtempSync(path.join(os.tmpdir(), 'darm-int-peer-')));
+      const nodes = ports.map((p, i) => startServer(p, { DARM_TOKENS: env.DARM_TOKENS, DARM_CLUSTER_TOKEN: 'cl-int-token', DARM_MIN_AGE_MS: '0', DARM_SNAPSHOT: path.join(dirs[i], 'node.json') }));
+      try {
+        for (const p of ports) await waitHealthy(p);
+        const reg = await req(ports[0], 'POST', '/register-and-broadcast-node', { token: TOKEN_OP, body: { newNodeUrl: `http://localhost:${ports[1]}` } });
+        assert.deepStrictEqual(reg.body.failedPeers, []);
+        const mined = await req(ports[0], 'GET', '/mine', { token: TOKEN_OP });
+        assert.deepStrictEqual(mined.body.failedPeers, []);
+        const chain = await req(ports[1], 'GET', '/blockchain', { token: TOKEN_RO });
+        assert.ok(chain.body.chain.some((b) => b.hash === mined.body.Block.hash), 'peer has the block');
+
+        for (const bad of ['/etc/darm.json', path.join(dirs[0], 'acs.key')]) {
+          assert.strictEqual((await req(ports[0], 'POST', '/darm/snapshot', { token: TOKEN_OP, body: { path: bad } })).status, 400, bad);
+        }
+        // A memory written on one node extends only its chain: peers then refuse its
+        // blocks, and the miner has to say so.
+        const claim = 'chains diverge after a local memory';
+        await req(ports[0], 'POST', '/darm/teach', { token: TOKEN_OP, body: { claim } });
+        await req(ports[0], 'POST', '/darm/observe', { token: TOKEN_OP, body: { claim, reward: 1, epistemic: { conf_cal: 0.92, u_ep: 0.05 } } });
+        const replay = await req(ports[0], 'POST', '/darm/replay', { token: TOKEN_OP });
+        assert.ok(replay.body.promoted >= 1, 'memory reached the chain: ' + JSON.stringify(replay.body));
+        const after = await req(ports[0], 'GET', '/mine', { token: TOKEN_OP });
+        assert.deepStrictEqual(after.body.failedPeers, [`http://localhost:${ports[1]}`]);
+
+        const ids = await Promise.all(ports.map((p) => req(p, 'GET', '/fabric/state', { token: TOKEN_RO })));
+        assert.notStrictEqual(ids[0].body.acsn, ids[1].body.acsn);
+      } finally {
+        for (const n of nodes) await stop(n);
+        for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+      }
+    });
+
+    await test('a node without tokens refuses to start; anonymous mode is explicit', async () => {
+      const bare = startServer(PORT + 5, { DARM_TOKENS: '', DARM_AUTH_TOKEN: '', DARM_CLUSTER_TOKEN: '', DARM_ALLOW_ANONYMOUS: '' });
+      const code = await new Promise((resolve) => bare.on('exit', resolve));
+      assert.strictEqual(code, 1);
+      const anon = startServer(PORT + 6, { DARM_TOKENS: '', DARM_AUTH_TOKEN: '', DARM_CLUSTER_TOKEN: '', DARM_ALLOW_ANONYMOUS: '1' });
+      try { assert.ok(await waitHealthy(PORT + 6)); } finally { await stop(anon); }
+    });
+
+    await test('the alert token can post alerts and do nothing else', async () => {
+      const srv = startServer(PORT + 7, { DARM_TOKENS: env.DARM_TOKENS, DARM_ALERT_TOKEN: 'alert-int-token' });
+      try {
+        await waitHealthy(PORT + 7);
+        assert.strictEqual((await req(PORT + 7, 'POST', '/darm/alerts', { token: 'alert-int-token', body: { alerts: [] } })).status, 200);
+        assert.strictEqual((await req(PORT + 7, 'GET', '/darm/state', { token: 'alert-int-token' })).status, 401);
+        assert.strictEqual((await req(PORT + 7, 'POST', '/darm/teach', { token: 'alert-int-token', body: { claim: 'x' } })).status, 401);
+      } finally { await stop(srv); }
+    });
   } finally {
     await stop(server);
     fs.rmSync(dataDir, { recursive: true, force: true });

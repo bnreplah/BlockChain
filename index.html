@@ -124,6 +124,25 @@
 	<script>
 		window.app = angular.module('BlockExplorer', []);
 
+		// The chain routes need a token (same browser storage key as the monitor).
+		app.factory('darmAuth', function($q, $injector) {
+			return {
+				request: function(config) {
+					const token = localStorage.getItem('darmToken');
+					if (token && config.url.charAt(0) === '/') config.headers.Authorization = 'Bearer ' + token;
+					return config;
+				},
+				responseError: function(response) {
+					if (response.status !== 401) return $q.reject(response);
+					const token = prompt('API token');
+					if (!token) return $q.reject(response);
+					localStorage.setItem('darmToken', token.trim());
+					return $injector.get('$http')(response.config);
+				}
+			};
+		});
+		app.config(function($httpProvider) { $httpProvider.interceptors.push('darmAuth'); });
+
 		app.controller('MainController', function($scope, $http) {
 			$scope.block = null;
 			$scope.transaction = null;

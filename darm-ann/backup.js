@@ -48,6 +48,8 @@ function verifyArchive(manifest) {
   const digest = sha256(Buffer.from(JSON.stringify(manifest.entries)));
   if (digest !== manifest.digest) return { ok: false, reason: 'manifest digest mismatch' };
   for (const name of manifest.files) {
+    // The names become file paths on restore: only the files a backup holds are allowed.
+    if (!allFiles().includes(name)) return { ok: false, reason: `unexpected file: ${String(name).slice(0, 40)}` };
     const e = manifest.entries[name];
     const buf = Buffer.from(e.content, 'base64');
     if (sha256(buf) !== e.sha256) return { ok: false, reason: `checksum mismatch: ${name}` };

@@ -73,6 +73,9 @@ async function op(kind){
   catch(e){ /* surfaced via stream */ }
 }
 
+// Task labels and messages can carry text sent to the API: never render it as HTML.
+const esc = (v)=>String(v == null ? '' : v).replace(/[&<>"']/g, (c)=>'&#'+c.charCodeAt(0)+';');
+
 function render(){
   const hide = $('hideDone').checked;
   const arr = [...tasks.values()].sort((a,b)=> (b.startedAt||b.createdAt)-(a.startedAt||a.createdAt));
@@ -82,14 +85,14 @@ function render(){
     `<span class="chip ${s}">${s} <b>${sum[s]||0}</b></span>`).join('');
   $('tasks').innerHTML = arr.filter(t=> !(hide && t.status==='done')).map(t=>{
     const pct = Math.round((t.progress||0)*100);
-    const steps = (t.steps||[]).slice(-4).map(s=>`<div>• ${s.message}</div>`).join('');
+    const steps = (t.steps||[]).slice(-4).map(s=>`<div>• ${esc(s.message)}</div>`).join('');
     return `<div class="task">
       <div class="task-head">
-        <span class="task-title">${t.label||t.type}</span>
-        <span class="badge ${t.status}">${t.status}</span>
+        <span class="task-title">${esc(t.label||t.type)}</span>
+        <span class="badge ${esc(t.status)}">${esc(t.status)}</span>
       </div>
-      <div class="bar ${t.status}"><span style="width:${pct}%"></span></div>
-      <div class="meta"><span>id ${t.id}</span><span>${pct}%</span><span>${fmtDur(t)}</span>${t.error?`<span class="err">${t.error}</span>`:''}</div>
+      <div class="bar ${esc(t.status)}"><span style="width:${pct}%"></span></div>
+      <div class="meta"><span>id ${esc(t.id)}</span><span>${pct}%</span><span>${fmtDur(t)}</span>${t.error?`<span class="err">${esc(t.error)}</span>`:''}</div>
       <div class="steps">${steps}</div>
     </div>`;
   }).join('') || '<div class="meta">No tasks yet. Trigger an operation above.</div>';
@@ -97,19 +100,24 @@ function render(){
 
 function upsert(t){ tasks.set(t.id, t); render(); }
 
+// The data needs a token, which an EventSource cannot send, so this page polls.
+let asked = false;
 async function refreshAll(){
-  try { const r = await fetch('/darm/tasks', { headers: authHeaders() }); const j = await r.json(); (j.tasks||[]).forEach(upsert); render(); } catch(e){}
-}
-
-function connect(){
-  const es = new EventSource('/darm/tasks/stream');
-  es.addEventListener('snapshot', (e)=>{ JSON.parse(e.data).forEach(upsert); $('live-dot').className='dot live'; $('conn').textContent='live'; });
-  es.addEventListener('task', (e)=>{ upsert(JSON.parse(e.data)); });
-  es.onerror = ()=>{ $('live-dot').className='dot'; $('conn').textContent='reconnecting…'; };
+  let live = false;
+  try {
+    const r = await fetch('/darm/tasks', { headers: authHeaders() });
+    if (r.status === 401 && !asked) {
+      asked = true;
+      const t = prompt('API token');
+      if (t) { localStorage.setItem('darmToken', t.trim()); asked = false; return refreshAll(); }
+    }
+    if (r.ok) { live = true; const j = await r.json(); (j.tasks||[]).forEach(upsert); render(); }
+  } catch(e){}
+  $('live-dot').className = live ? 'dot live' : 'dot';
+  $('conn').textContent = live ? 'live' : 'not connected';
 }
 refreshAll();
-connect();
-setInterval(refreshAll, 5000);
+setInterval(refreshAll, 2000);
 </script>
 </body>
 </html>

@@ -9,11 +9,13 @@ image:
 service:
   port: 3001
 
-# API tokens. Provide your own; empty disables auth (not recommended in prod).
+# API tokens. There is no default: the install fails until you either name an existing
+# Secret (preferred; keys DARM_TOKENS and DARM_CLUSTER_TOKEN) or set both values below.
 tokens:
+  existingSecret: ""
   # "operator-token:operator,read-token:read"
-  api: "change-me-operator:operator,change-me-read:read"
-  cluster: "change-me-cluster"
+  api: ""
+  cluster: ""
 
 config:
   snapshotPath: /data/node.json

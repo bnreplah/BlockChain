@@ -97,8 +97,16 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const show = (o) => { $('out').textContent = typeof o === 'string' ? o : JSON.stringify(o, null, 2); };
-async function getJSON(u){ const r = await fetch(u); return r.json(); }
-async function postJSON(u, body){ const r = await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}); return r.json(); }
+// Every data route needs a token. It is kept in this browser only (same key as the monitor).
+function authHeaders(){ const t=localStorage.getItem('darmToken'); return t ? { Authorization: 'Bearer '+t } : {}; }
+async function api(u, opts){
+  const o = opts || {};
+  const r = await fetch(u, { ...o, headers: { ...(o.headers||{}), ...authHeaders() } });
+  if (r.status === 401) { const t = prompt('API token'); if (t) { localStorage.setItem('darmToken', t.trim()); return api(u, opts); } }
+  return r.json();
+}
+function getJSON(u){ return api(u); }
+function postJSON(u, body){ return api(u, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}); }
 
 async function act(kind){
   const claim = $('claim').value.trim(); if(!claim) return;
@@ -114,7 +122,9 @@ async function query(){ const q=$('q').value.trim(); if(!q) return; show(await g
 async function navigate(){ const q=$('q').value.trim(); if(!q) return; show(await getJSON('/darm/navigate?q='+encodeURIComponent(q)+'&steps=6')); }
 async function post(u){ show(await postJSON(u)); refresh(); }
 
-function statRow(k,v){ return '<div class="stat"><span>'+k+'</span><b>'+v+'</b></div>'; }
+// Names and ids come from the API: never render them as HTML.
+const esc = (v)=>String(v == null ? '' : v).replace(/[&<>"']/g, (c)=>'&#'+c.charCodeAt(0)+';');
+function statRow(k,v){ return '<div class="stat"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>'; }
 
 async function refresh(){
   try {
@@ -139,11 +149,11 @@ async function refresh(){
     const vs = await getJSON('/darm/validators');
     $('validators').querySelector('tbody').innerHTML =
       '<tr><th>node</th><th>weight</th><th></th></tr>' +
-      vs.validators.map(v=>'<tr><td>'+v.nodeId+(v.self?' <span class="muted">(self)</span>':'')+'</td><td>'+v.weight.toFixed(3)+'</td><td>'+
-        (v.self?'':'<button onclick="rm(\''+v.nodeId+'\')">remove</button>')+'</td></tr>').join('');
+      vs.validators.map(v=>'<tr><td>'+esc(v.nodeId)+(v.self?' <span class="muted">(self)</span>':'')+'</td><td>'+v.weight.toFixed(3)+'</td><td>'+
+        (v.self?'':'<button data-id="'+esc(v.nodeId)+'" onclick="rm(this.dataset.id)">remove</button>')+'</td></tr>').join('');
   } catch(e){ show('refresh error: '+e.message); }
 }
-async function rm(id){ show(await fetch('/darm/validators/'+encodeURIComponent(id),{method:'DELETE'}).then(r=>r.json())); refresh(); }
+async function rm(id){ show(await api('/darm/validators/'+encodeURIComponent(id),{method:'DELETE'})); refresh(); }
 
 refresh();
 setInterval(refresh, 3000);

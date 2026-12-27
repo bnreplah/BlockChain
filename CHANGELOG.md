@@ -3,6 +3,52 @@
 All notable changes to the DARM-ANN implementation in this repository.
 Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased] — Deployment hardening
+
+- **Security: authentication bypass fixed.** The guard matched paths case-sensitively while
+  Express routes are case-insensitive, so `/DARM/...` skipped it. Every route now needs a token
+  except an exact list of probes, the metrics scrape and static pages.
+- **Security:** the chain and peer routes (`/register-node*`, `/transaction*`, `/mine`,
+  `/recieve-new-block`, `/consensus`, `/blockchain`, explorer lookups) had no authentication.
+  Peer URLs must be plain http(s) origins (`DARM_PEER_ALLOWLIST` narrows them), and one
+  unreachable peer no longer crashes the node.
+- **Security:** the fabric identity was derived from the node's public URL, so anyone could forge
+  its adverts. It is now a random seed in `acs.key` next to the snapshot. **The ACSN changes once
+  on upgrade.** Snapshot and restore paths are confined to the data directory; dashboard and
+  monitor escape API values.
+- **BREAKING:** a node without tokens refuses to start (`DARM_ALLOW_ANONYMOUS=1` for a
+  loopback-only development node). `/login`, `/token`, `/logout`, `/register` and `/access` are
+  removed: none of them worked. `jsonwebtoken` is no longer a dependency.
+- **BREAKING:** `POST /darm/alerts` needs a token (`DARM_ALERT_TOKEN` in the compose setup).
+- `.env` is no longer tracked. Its old values remain in git history: **rotate them**.
+- Block propagation works (the miner posted to a misspelled path) and reports `failedPeers`.
+  Limit: a node's long-term memory extends its own chain, after which peers refuse its blocks.
+- New: `sh deploy/test-deploy.sh` starts and smoke-tests a 3-node cluster; compose ports are
+  published on loopback only.
+
+## [Unreleased] — BFT message binding, no default tokens, dependency cleanup
+
+- **BREAKING (consensus wire format v2).** Every BFT message, nil votes included, is now
+  signed over type, height, round, sender and the SHA-256 of the value; tallies are per
+  value. Before, the signature covered only a caller-supplied `claim_id` (undefined in the
+  cluster/RSM harnesses), so votes for different values or heights could be combined, and a
+  leader could send different contents under one id. v1 peers are ignored: upgrade all
+  validators of a cluster together. The in-process CDCP path needs no action.
+- **Locking** follows Tendermint: a locked node changes value only on a verified
+  proof-of-lock. The lock and its proof are stored in the WAL, and a recovered node resumes
+  in a round it has not voted in.
+- **Liveness fix:** a node whose own vote completed a quorum, and any round's proposer,
+  overwrote its live timer with a dead one and could wait forever. Late precommits from past
+  rounds now count, and round timeouts grow (to 5x).
+- A decision reports the `value` agreed on, and waits for its contents if they are missing.
+- **BREAKING (deploy).** No default API tokens. The Helm chart fails without
+  `tokens.existingSecret` or explicit tokens; the plain manifest no longer contains a Secret;
+  the app refuses `change-me-*`. `tokens.existingSecret`, used by `values-staging.yaml`, was
+  ignored by the chart, so such installs ran with the public placeholders: **rotate them**.
+- **Dependencies:** removed unused `eccrypto-js`, deprecated `request-promise` (now a small
+  `fetch` helper with timeouts that never follows redirects) and `nodemon` (`node --watch`);
+  updated `express` and `crypto-js`. `npm audit`: 25 production findings → 0. Needs Node 20+.
+
 ## [Unreleased] — Compute pooling and paper alignment
 
 - **CPU + GPU compute pooling** (`fabric/compute.js`): `capability.compute`

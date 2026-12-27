@@ -1,7 +1,6 @@
 const express = require('express');
 
 const router = express.Router();//creates router object with express so that way we can import our routes in here
-const user = require('../models/User.js');
 //const Blockchain = require('../structures/Blockchain');
 
 const app = express();

@@ -90,9 +90,14 @@ function verifyVote(v) {
   }
 }
 
-/** Canonical byte encoding of a vote's signed fields (must match signer). */
+/**
+ * Canonical byte encoding of a vote's signed fields (must match signer). `value_id` binds the
+ * vote to the exact contents voted on; votes stored before it existed still verify.
+ */
 function canonicalVoteBytes(v) {
-  return Buffer.from(JSON.stringify({ claim_id: v.claim_id, node_id: v.node_id, vote: v.vote, vote_score: round6(v.vote_score) }));
+  const fields = { claim_id: v.claim_id, node_id: v.node_id, vote: v.vote, vote_score: round6(v.vote_score) };
+  if (v.value_id != null) fields.value_id = v.value_id;
+  return Buffer.from(JSON.stringify(fields));
 }
 
 function round6(x) {

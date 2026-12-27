@@ -5,8 +5,8 @@
 #
 # Provide real secrets out-of-band (do NOT commit them):
 #   kubectl -n darm-ann create secret generic darm-tokens \
-#     --from-literal=DARM_TOKENS='ops-secret:operator,ro-secret:read' \
-#     --from-literal=DARM_CLUSTER_TOKEN='cluster-secret'
+#     --from-literal=DARM_TOKENS="$(openssl rand -hex 32):operator,$(openssl rand -hex 32):read" \
+#     --from-literal=DARM_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 replicaCount: 3
 
 image:

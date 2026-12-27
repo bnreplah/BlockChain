@@ -81,12 +81,14 @@ async function runChild(i, n, basePort, master) {
         nodeId: me, key: keys[i], validators: set, transport, tauC: 0.67,
         useTimers: true, timeoutMs: 200, height: m.height, wal, autoConnect: false,
         evaluate: () => ({ vote: 'YES', score: 0.9 }),
-        onDecide: () => {
-          committed[m.height] = m.value.claim;
+        onDecide: ({ value }) => {
+          committed[m.height] = value.claim; // what the quorum decided, not what we proposed
+          wal.append({ t: 'COMMIT', height: m.height, value, node: me });
           height = m.height + 1;
-          process.send({ committed: true, height: m.height, value: m.value.claim });
+          process.send({ committed: true, height: m.height, value: value.claim });
         },
       });
+      bft.recoverFromWAL(); // a retried or restarted height must not vote twice in a round
       bft.start(m.value);
     }
   });

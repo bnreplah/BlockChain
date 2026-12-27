@@ -47,11 +47,12 @@ helm install kps prometheus-community/kube-prometheus-stack -n monitoring --crea
 
 # 2. Namespace + secrets (never commit these).
 kubectl create namespace darm-ann
+OPS_TOKEN="$(openssl rand -hex 32)"
 kubectl -n darm-ann create secret generic darm-tokens \
-  --from-literal=DARM_TOKENS='ops-secret:operator,ro-secret:read' \
-  --from-literal=DARM_CLUSTER_TOKEN='cluster-secret'
+  --from-literal=DARM_TOKENS="$OPS_TOKEN:operator,$(openssl rand -hex 32):read" \
+  --from-literal=DARM_CLUSTER_TOKEN="$(openssl rand -hex 32)"
 kubectl -n darm-ann create secret generic agents-ts   --from-literal=TS_AUTHKEY='tskey-...'
-kubectl -n darm-ann create secret generic agents-auth --from-literal=DARM_TOKEN='ops-secret'
+kubectl -n darm-ann create secret generic agents-auth --from-literal=DARM_TOKEN="$OPS_TOKEN"
 
 # 3. (optional) Headscale control plane for the agent VPN.
 #    Deploy Headscale, create an auth key, and set tailscale.loginServer below.
@@ -79,7 +80,7 @@ curl -s localhost:3001/darm/health
 curl -s localhost:3001/darm/version        # → "paperVersion":"7.2"
 
 # memory lifecycle (operator token)
-AUTH='Authorization: Bearer ops-secret'
+AUTH="Authorization: Bearer $OPS_TOKEN"
 C='staging smoke fact'
 curl -sf -X POST -H "$AUTH" -H 'Content-Type: application/json' -d "{\"claim\":\"$C\"}" localhost:3001/darm/teach
 curl -sf -X POST -H "$AUTH" -H 'Content-Type: application/json' -d "{\"claim\":\"$C\",\"reward\":1}" localhost:3001/darm/observe
